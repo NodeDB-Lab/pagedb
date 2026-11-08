@@ -126,6 +126,25 @@ impl<'db, V: Vfs + Clone> ReadTxn<'db, V> {
         self.tree().collect_range(start, end).await
     }
 
+    /// Return at most `limit` keys in ascending order without resolving values.
+    ///
+    /// `start` is inclusive and `end` is exclusive. `None` leaves that bound open.
+    /// An empty or inverted range returns no keys, as does a zero limit.
+    /// Overflow value pages remain unread.
+    /// Resume with the last returned key followed by `0x00`.
+    /// A batch shorter than a positive `limit` means the range ended.
+    pub async fn scan_keys(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        self.check_abort()?;
+        self.tree()
+            .collect_keys_batch_in_range(start, end, limit)
+            .await
+    }
+
     /// Forward scan of at most `limit` records at or after `start`, in
     /// ascending key order.
     ///

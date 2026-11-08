@@ -476,7 +476,7 @@ impl<V: Vfs> BTree<V> {
         let mut cursor: Vec<u8> = start.to_vec();
         loop {
             let keys = self
-                .collect_keys_batch_in_range(&cursor, end, DELETE_RANGE_CHUNK)
+                .collect_keys_batch_in_range(Some(&cursor), Some(end), DELETE_RANGE_CHUNK)
                 .await?;
             let Some(last) = keys.last() else {
                 return Ok(removed);
