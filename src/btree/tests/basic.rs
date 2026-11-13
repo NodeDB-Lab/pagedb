@@ -455,49 +455,6 @@ async fn malformed_node_body_reports_corruption_instead_of_panicking() {
 }
 
 #[test]
-fn delete_range_rejects_leaf_sibling_cycle_without_hanging() {
-    let (tx, rx) = mpsc::channel();
-
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let result = runtime.block_on(async {
-            let pager = fresh_pager().await;
-            let realm = RealmId::new([1; 16]);
-            let leaf_page_id = 31;
-
-            let mut leaf = Leaf::new();
-            leaf.right_sibling = leaf_page_id;
-            leaf.upsert(b"k", LeafValue::Inline(b"v".as_slice().into()));
-            let mut body = vec![0u8; body_capacity(PAGE)];
-            leaf.encode(&mut body).unwrap();
-            pager
-                .write_main_page(leaf_page_id, realm, PageKind::BTreeLeaf, &body)
-                .await
-                .unwrap();
-
-            let mut tree = BTree::open(pager, realm, leaf_page_id, 32, PAGE);
-            tree.delete_range(b"a", b"z").await.map(|_| ())
-        });
-        let _ = tx.send(result);
-    });
-
-    let result = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("delete_range sibling-cycle detection should return before the timeout");
-    let error = result.expect_err("leaf sibling cycles must not be accepted");
-    assert!(
-        matches!(
-            error,
-            PagedbError::Corruption(CorruptionDetail::LeafSiblingMismatch { .. })
-        ),
-        "expected LeafSiblingMismatch, got {error:?}"
-    );
-}
-
-#[test]
 fn get_rejects_internal_child_cycle_without_hanging() {
     let (tx, rx) = mpsc::channel();
 

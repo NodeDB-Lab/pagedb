@@ -269,9 +269,8 @@ fn generated_pointer_graphs_never_wedge_the_write_walks() {
                 lay_out_graph(&pager, &specs).await;
                 let mut tree =
                     BTree::open(pager, REALM, FIRST_PAGE, FIRST_PAGE + POOL as u64, PAGE);
-                // `delete_range` walks the leaf sibling chain while mutating
-                // it; `put` re-descends after every split. Both are the shapes
-                // the existing cycle regressions cover for one fixed graph.
+                // `delete_range` walks the leaves through their parents while
+                // it mutates them. `put` re-descends after every split.
                 let _ = tree.delete_range(&[start], &[end]).await;
                 let _ = tree.put(&[start], &[end; 8]).await;
                 let _ = tree.delete(&[start]).await;

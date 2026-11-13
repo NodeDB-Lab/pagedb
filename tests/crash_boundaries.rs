@@ -672,6 +672,85 @@ async fn compaction_interrupted_after_the_scratch_rename_reopens_wholly_compacte
     assert_clean(&reopened, "commit after an interrupted compaction").await;
 }
 
+/// The compacted image a crash after the scratch rename leaves behind spans
+/// several leaves. Commits on the reopened store relocate leaves by
+/// copy-on-write, and a bounded key scan must still return every survivor.
+#[tokio::test(flavor = "current_thread")]
+async fn commits_after_a_compaction_crash_keep_every_survivor_scannable() {
+    let vfs = BoundaryVfs::new();
+    let db = Db::open(vfs.clone(), KEK, PAGE, REALM, OpenOptions::default())
+        .await
+        .unwrap();
+
+    {
+        let mut txn = db.begin_write().await.unwrap();
+        for index in 0..400u32 {
+            txn.put(key(index).as_bytes(), &[0xAC; 128]).await.unwrap();
+        }
+        txn.commit().await.unwrap();
+    }
+    {
+        let mut txn = db.begin_write().await.unwrap();
+        for index in (0..400u32).filter(|index| index % 2 == 1) {
+            txn.delete(key(index).as_bytes()).await.unwrap();
+        }
+        txn.commit().await.unwrap();
+    }
+
+    vfs.fail_sync_dirs(true);
+    assert!(
+        matches!(
+            db.compact_now().await,
+            Err(PagedbError::DurablyCommittedButUnpublished { .. })
+        ),
+        "an unsynced post-rename compaction must report the commit as unpublished"
+    );
+    vfs.fail_sync_dirs(false);
+    drop(db);
+
+    let reopened = Db::open(vfs.clone(), KEK, PAGE, REALM, OpenOptions::default())
+        .await
+        .unwrap();
+    // One commit per survivor near the top of the range, so the leaves that
+    // move are not the first one.
+    let mut survivors: Vec<Vec<u8>> = (0..400u32)
+        .filter(|index| index % 2 == 0)
+        .map(|index| key(index).into_bytes())
+        .collect();
+    for index in (300..400u32).filter(|index| index % 2 == 0) {
+        let mut txn = reopened.begin_write().await.unwrap();
+        txn.put(key(index).as_bytes(), &[0xBD; 128]).await.unwrap();
+        txn.commit().await.unwrap();
+    }
+    {
+        let mut txn = reopened.begin_write().await.unwrap();
+        txn.delete(key(398).as_bytes()).await.unwrap();
+        txn.commit().await.unwrap();
+    }
+    survivors.retain(|survivor| survivor.as_slice() != key(398).as_bytes());
+
+    let read = reopened.begin_read().await.unwrap();
+    assert_eq!(
+        read.scan_keys(None, None, usize::MAX).await.unwrap(),
+        survivors,
+        "a key scan after a compaction crash and later commits must return every survivor"
+    );
+    for index in (0..398u32).filter(|index| index % 2 == 0) {
+        let expected: &[u8] = if index >= 300 {
+            &[0xBD; 128]
+        } else {
+            &[0xAC; 128]
+        };
+        assert_eq!(
+            read.get(key(index).as_bytes()).await.unwrap().as_deref(),
+            Some(expected),
+            "survivor {index} is wrong after the compaction crash"
+        );
+    }
+    drop(read);
+    assert_clean(&reopened, "commits after an interrupted compaction").await;
+}
+
 const REKEY_ROWS: u32 = 40;
 const REKEY_TARGET_KEK: [u8; 32] = [0x3C; 32];
 

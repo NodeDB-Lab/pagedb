@@ -181,8 +181,8 @@ impl<V: Vfs> BTree<V> {
     /// Shared by bounded key reads and range deletion. Neither resolves values
     /// or reads their overflow chains. The caller holds one bounded chunk.
     ///
-    /// Cross-checks each leaf's `right_sibling` against the parent-mediated
-    /// successor and rejects a disagreement before walking divergent orderings.
+    /// The walk is parent-mediated, like every other scan. It never reads a
+    /// leaf's persisted sibling links: no write path keeps them current.
     pub(crate) async fn collect_keys_batch_in_range(
         &self,
         start: Option<&[u8]>,
@@ -193,10 +193,8 @@ impl<V: Vfs> BTree<V> {
         if self.root_page_id == 0 || limit == 0 || end.is_some_and(|end| start >= end) {
             return Ok(Vec::new());
         }
-        // Parent paths are authoritative for fresh same-session split leaves;
-        // their sibling links remain zero until flush.
         let mut path = self.path_to_leaf_for_key(start).await?;
-        let mut seen_leaves = SeenPageIds::new("leaf_siblings");
+        let mut seen_leaves = scan_guard();
         let mut out: Vec<Vec<u8>> = Vec::with_capacity(limit.min(SCAN_PREALLOC_CAP));
         loop {
             let leaf_page_id = path
@@ -216,22 +214,9 @@ impl<V: Vfs> BTree<V> {
                     }
                 }
             }
-            let next_path = self.next_leaf_after(&path).await?;
-            match (leaf.right_sibling, next_path) {
-                (0, Some(parent_next)) => path = parent_next,
-                (0, None) => return Ok(out),
-                (right_sibling, Some(parent_next))
-                    if parent_next.last().copied() == Some(right_sibling) =>
-                {
-                    path = parent_next;
-                }
-                (right_sibling, parent_next) => {
-                    return Err(PagedbError::leaf_sibling_mismatch(
-                        leaf_page_id,
-                        right_sibling,
-                        parent_next.and_then(|path| path.last().copied()),
-                    ));
-                }
+            match self.next_leaf_after(&path).await? {
+                Some(next_path) => path = next_path,
+                None => return Ok(out),
             }
         }
     }

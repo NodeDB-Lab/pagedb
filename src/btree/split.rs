@@ -13,8 +13,8 @@ use super::leaf::Leaf;
 /// leftward one record at a time until both halves fit. This guarantees the
 /// caller never receives a half that would fail `leaf.encode()`.
 ///
-/// Returns `(left, right, separator_key)`. Caller wires sibling pointers and
-/// allocates `page_ids`.
+/// Returns `(left, right, separator_key)`. Both halves carry zero sibling
+/// links. The caller allocates `page_ids`.
 #[must_use]
 pub fn split_leaf(mut leaf: Leaf, monotonic: bool, page_size: usize) -> (Leaf, Leaf, Vec<u8>) {
     let total = leaf.records.len();
@@ -63,7 +63,7 @@ pub fn split_leaf(mut leaf: Leaf, monotonic: bool, page_size: usize) -> (Leaf, L
     let right_records = leaf.records.split_off(split_at);
     let sep_key = right_records[0].0.clone();
     let left = Leaf {
-        left_sibling: leaf.left_sibling,
+        left_sibling: 0,
         right_sibling: 0,
         records: leaf.records,
     };

@@ -147,7 +147,7 @@ impl PagedbError {
 
     /// Canonical constructor for a cyclic linked page structure. `structure`
     /// names the walk that found the loop — `"btree_descent"`,
-    /// `"leaf_siblings"`, `"free_list"`.
+    /// `"btree_scan"`, `"free_list"`.
     ///
     /// No longer `const fn`, for the same reason as [`Self::segment_metadata_mismatch`].
     #[must_use]

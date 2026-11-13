@@ -47,6 +47,11 @@ impl LeafValue {
 }
 
 /// Decoded leaf node. Keys and values held in sorted order.
+///
+/// pagedb writes both sibling links as zero and never reads them. A commit
+/// relocates a leaf by copy-on-write and rewrites only its parent spine, so a
+/// neighbour's link to the old page goes stale. Every walk finds the next leaf
+/// through the parents. A nonzero link in an existing image is ignored.
 #[derive(Debug, Clone)]
 pub struct Leaf {
     pub left_sibling: u64,

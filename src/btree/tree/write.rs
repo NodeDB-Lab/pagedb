@@ -235,12 +235,9 @@ impl<V: Vfs> BTree<V> {
                 .expect("dirty before split")
         };
         let new_leaf_page = self.allocate_page();
-        let (mut left, mut right, sep_key) = split_leaf(leaf, monotonic, self.page_size);
+        // Both halves carry zero sibling links.
+        let (left, right, sep_key) = split_leaf(leaf, monotonic, self.page_size);
         let right_page = self.allocate_page();
-        left.left_sibling = 0;
-        left.right_sibling = 0;
-        right.left_sibling = 0;
-        right.right_sibling = 0;
         // Defer encode + pager write until flush. Both halves are pinned to
         // fresh page ids; no further CoW or spine fix-up is required.
         self.fresh_leaves.insert(new_leaf_page, left);
@@ -328,7 +325,11 @@ impl<V: Vfs> BTree<V> {
         if self.dirty_leaves.contains_key(&page_id) {
             return Ok(());
         }
-        let leaf = self.decode_leaf_from_pager(page_id).await?;
+        let mut leaf = self.decode_leaf_from_pager(page_id).await?;
+        // An existing image can carry nonzero sibling links. The copy-on-write
+        // page gets zero links, like every leaf pagedb writes.
+        leaf.left_sibling = 0;
+        leaf.right_sibling = 0;
         self.dirty_leaves.insert(page_id, leaf);
         self.scheduled_frees.push(page_id);
         let parent_chain = if path.len() <= 1 {
