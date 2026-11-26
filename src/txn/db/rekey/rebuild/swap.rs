@@ -143,7 +143,14 @@ impl<V: Vfs + Clone> Db<V> {
             return Err(unpublished());
         }
         let _ = self
-            .finish_durable_commit_visible(&visibility, state, commit, image.counter_anchor, &[])
+            .finish_durable_commit_visible(
+                &visibility,
+                state,
+                commit,
+                image.counter_anchor,
+                &[],
+                None,
+            )
             .await
             .map_err(|error| PagedbError::rekey_target_epoch_activated(commit, error))?;
         publish.disarm();

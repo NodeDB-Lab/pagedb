@@ -17,7 +17,8 @@ use super::super::super::mode::{
 };
 use super::super::core::{Db, WriterState};
 use super::super::restore_mode;
-use super::modes::{DbModeCapabilities, map_lock_contention};
+use super::modes::DbModeCapabilities;
+use super::sentinels::map_lock_contention;
 
 impl<V: Vfs + Clone> Db<V> {
     /// Promote a frozen read-only handle to Follower mode after excluding all
@@ -142,7 +143,8 @@ impl<V: Vfs + Clone> Db<V> {
         drop(acquisition);
         crate::diag::lock_acquired(role, WRITER_LOCK_PATH);
         self.sentinel_locks.push(writer_lock);
-        Ok(())
+        // A writer reuses pages, so it scans the pins observers hold.
+        self.join_reader_table_as_writer().await
     }
 
     /// Record a restore-mode transition with a header-only commit.

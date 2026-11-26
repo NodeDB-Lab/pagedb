@@ -15,6 +15,10 @@
 //! holds no file handle between page reads, so after the swap only a read
 //! already in flight can reach the old image. The pager tracks those handles.
 //!
+//! An observer is the exception. It keeps the handle its header came from, so
+//! it reads the old image for its whole life. A live slot in the reader table
+//! therefore holds every pending wipe back.
+//!
 //! A crash leaves the second name behind. Open resolves it. If its header pages
 //! equal those of `main.db`, the rename never happened, so it is the live file
 //! and only the name goes. Otherwise it is a replaced image and is wiped. Every
@@ -110,12 +114,32 @@ impl<V: Vfs + Clone> Db<V> {
     ///
     /// The caller has renamed over `main.db` and closed the pager's main
     /// handle. The swap is durable here, so an error does not fail it. A wipe
-    /// that cannot run yet stays pending under its second name. The next
-    /// `gc_now`, swap, or open finishes it.
+    /// that cannot run yet stays pending under its second name: a read in
+    /// flight or a live observer holds the old image. The next `gc_now`, swap,
+    /// or open finishes it.
     pub(crate) async fn finish_replaced_image_wipe(&self, staged: Option<StagedImageWipe>) {
         let Some(staged) = staged else {
             return;
         };
+        match self.oldest_external_pin().await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                tracing::info!(
+                    path = %staged.path,
+                    "secure delete: an observer reads the replaced main.db image; \
+                     the wipe stays pending"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::error!(
+                    path = %staged.path,
+                    %error,
+                    "secure delete: the reader table did not read; the wipe stays pending"
+                );
+                return;
+            }
+        }
         if !self.wait_for_closed_main_handles().await {
             tracing::info!(
                 path = %staged.path,
@@ -148,7 +172,10 @@ impl<V: Vfs + Clone> Db<V> {
                 pending.push(path);
             }
         }
-        if pending.is_empty() || !self.wait_for_closed_main_handles().await {
+        if pending.is_empty()
+            || self.oldest_external_pin().await?.is_some()
+            || !self.wait_for_closed_main_handles().await
+        {
             return Ok(());
         }
         let live = self.header_pages(&self.main_db_path).await?;

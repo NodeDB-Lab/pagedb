@@ -5,6 +5,8 @@ use std::future::Future;
 use crate::Result;
 use crate::errors::PagedbError;
 
+#[cfg(any(test, all(target_arch = "wasm32", feature = "opfs")))]
+use super::js_number::whole_f64_to_u64;
 use super::types::{OpenMode, ReadReq, WriteReq};
 
 /// Abstract file-system surface used by the pager. Implementations provide
@@ -401,8 +403,12 @@ pub(crate) fn checked_opfs_byte_count(
             format!("OPFS {kind} returned an invalid byte count"),
         )));
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let count = n as u64;
+    let count = whole_f64_to_u64(n).ok_or_else(|| {
+        PagedbError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("OPFS {kind} returned an invalid byte count"),
+        ))
+    })?;
     let requested = u64::try_from(requested).map_err(|_| {
         PagedbError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -432,8 +438,12 @@ pub(crate) fn checked_opfs_file_size(size: f64) -> Result<u64> {
             "OPFS returned an invalid file size",
         )));
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    Ok(size as u64)
+    whole_f64_to_u64(size).ok_or_else(|| {
+        PagedbError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "OPFS returned an invalid file size",
+        ))
+    })
 }
 
 /// Validate a `u64` file length before passing it to signed native syscalls.
@@ -570,6 +580,7 @@ mod tests {
         );
     }
 
+    use std::future::{Ready, ready};
     use std::sync::{Arc, Mutex};
 
     use super::{
@@ -606,41 +617,60 @@ mod tests {
         }
     }
 
-    // This synchronous test double implements the production async contract.
-    #[allow(clippy::unused_async_trait_impl)]
+    /// A ready future for a method the `write_all_at` tests never call.
+    fn not_used<T: Send>() -> Ready<crate::Result<T>> {
+        ready(Err(crate::errors::PagedbError::Unsupported))
+    }
+
+    // This synchronous test double implements the production async contract
+    // with ready futures.
     impl VfsFile for ScriptedWriteFile {
-        async fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> crate::Result<usize> {
-            unimplemented!("read_at is not used by write_all_at tests")
+        fn read_at(
+            &self,
+            _offset: u64,
+            _buf: &mut [u8],
+        ) -> impl Future<Output = crate::Result<usize>> + Send {
+            not_used()
         }
 
-        async fn read_at_vectored(&self, _reqs: &mut [ReadReq<'_>]) -> crate::Result<()> {
-            unimplemented!("read_at_vectored is not used by write_all_at tests")
+        fn read_at_vectored(
+            &self,
+            _reqs: &mut [ReadReq<'_>],
+        ) -> impl Future<Output = crate::Result<()>> + Send {
+            not_used()
         }
 
-        async fn write_at(&mut self, offset: u64, buf: &[u8]) -> crate::Result<usize> {
+        fn write_at(
+            &mut self,
+            offset: u64,
+            buf: &[u8],
+        ) -> impl Future<Output = crate::Result<usize>> + Send {
             let mut state = self.state.lock().unwrap();
             state.calls.push((offset, buf.len()));
-            Ok(state.completions.remove(0))
+            ready(Ok(state.completions.remove(0)))
         }
 
-        async fn write_at_vectored(&mut self, _reqs: &[WriteReq<'_>]) -> crate::Result<()> {
-            unimplemented!("write_at_vectored is not used by write_all_at tests")
+        fn write_at_vectored(
+            &mut self,
+            _reqs: &[WriteReq<'_>],
+        ) -> impl Future<Output = crate::Result<()>> + Send {
+            not_used()
         }
 
-        async fn sync(&mut self) -> crate::Result<()> {
-            Ok(())
+        fn sync(&mut self) -> impl Future<Output = crate::Result<()>> + Send {
+            ready(Ok(()))
         }
 
-        async fn truncate(&mut self, _len: u64) -> crate::Result<()> {
-            Ok(())
+        fn truncate(&mut self, _len: u64) -> impl Future<Output = crate::Result<()>> + Send {
+            ready(Ok(()))
         }
 
-        async fn len(&self) -> crate::Result<u64> {
-            Ok(0)
+        fn len(&self) -> impl Future<Output = crate::Result<u64>> + Send {
+            ready(Ok(0))
         }
 
-        async fn is_empty(&self) -> crate::Result<bool> {
-            Ok(true)
+        fn is_empty(&self) -> impl Future<Output = crate::Result<bool>> + Send {
+            ready(Ok(true))
         }
 
         fn supports_direct_io(&self) -> bool {

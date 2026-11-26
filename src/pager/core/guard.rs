@@ -24,7 +24,7 @@ pub struct PageGuard {
 
 impl PageGuard {
     /// Decrypted body bytes (slot directory + payload area of the page,
-    /// `page_size - 40` bytes) as an owned handle that outlives the guard.
+    /// `page_size - 48` bytes) as an owned handle that outlives the guard.
     ///
     /// Shares the page's buffer rather than copying it, on the same terms as
     /// [`body_slice`](Self::body_slice). Prefer [`body_ref`](Self::body_ref)

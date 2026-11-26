@@ -6,6 +6,7 @@
 //! live across a suspension and nothing needs the blocking pool.
 
 use std::collections::BTreeMap;
+use std::future::{Future, ready};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -106,14 +107,8 @@ pub struct MemFile {
     writable: bool,
 }
 
-// These methods implement an async storage contract. Some finish immediately
-// in memory, but keeping the trait-shaped futures avoids a backend-specific API.
-#[allow(clippy::unused_async_trait_impl)]
-impl Vfs for MemVfs {
-    type File = MemFile;
-    type LockHandle = MemLockHandle;
-
-    async fn open(&self, path: &str, mode: OpenMode) -> Result<Self::File> {
+impl MemVfs {
+    fn open_now(&self, path: &str, mode: OpenMode) -> Result<MemFile> {
         let path = &canonical_native_path(path)?;
         let mut files = self.inner.files.lock();
         let exists = files.contains_key(path);
@@ -139,14 +134,14 @@ impl Vfs for MemVfs {
         Ok(MemFile { inode, writable })
     }
 
-    async fn remove(&self, path: &str) -> Result<()> {
+    fn remove_now(&self, path: &str) -> Result<()> {
         let path = &canonical_native_path(path)?;
         let mut files = self.inner.files.lock();
         files.remove(path);
         Ok(())
     }
 
-    async fn hard_link(&self, from: &str, to: &str) -> Result<()> {
+    fn hard_link_now(&self, from: &str, to: &str) -> Result<()> {
         let from = &canonical_native_path(from)?;
         let to = canonical_native_path(to)?;
         let mut files = self.inner.files.lock();
@@ -164,7 +159,7 @@ impl Vfs for MemVfs {
         Ok(())
     }
 
-    async fn rename(&self, from: &str, to: &str) -> Result<()> {
+    fn rename_now(&self, from: &str, to: &str) -> Result<()> {
         let from = &canonical_native_path(from)?;
         let to = canonical_native_path(to)?;
         let mut files = self.inner.files.lock();
@@ -177,7 +172,7 @@ impl Vfs for MemVfs {
         Ok(())
     }
 
-    async fn list_dir(&self, path: &str) -> Result<Vec<String>> {
+    fn list_dir_now(&self, path: &str) -> Result<Vec<String>> {
         let path = canonical_native_path(path)?;
         let prefix = if path.ends_with('/') {
             path.clone()
@@ -195,21 +190,7 @@ impl Vfs for MemVfs {
         Ok(out)
     }
 
-    async fn mkdir_all(&self, path: &str) -> Result<()> {
-        // No persistent directory entries to create, but the path still has to
-        // be a legal one — silently accepting what every other backend rejects
-        // is how a test suite stops catching path bugs.
-        canonical_native_path(path)?;
-        Ok(())
-    }
-
-    async fn sync_dir(&self, path: &str) -> Result<()> {
-        // No durability semantics, but the same path contract applies.
-        canonical_native_path(path)?;
-        Ok(())
-    }
-
-    async fn lock_exclusive(&self, path: &str) -> Result<Self::LockHandle> {
+    fn lock_exclusive_now(&self, path: &str) -> Result<MemLockHandle> {
         let lock_ref = self.lookup_or_create_lock(&canonical_native_path(path)?);
         let mut state = lock_ref.state.lock();
         match *state {
@@ -225,7 +206,7 @@ impl Vfs for MemVfs {
         }
     }
 
-    async fn lock_shared(&self, path: &str) -> Result<Self::LockHandle> {
+    fn lock_shared_now(&self, path: &str) -> Result<MemLockHandle> {
         let lock_ref = self.lookup_or_create_lock(&canonical_native_path(path)?);
         let mut state = lock_ref.state.lock();
         let next = match *state {
@@ -242,9 +223,8 @@ impl Vfs for MemVfs {
     }
 }
 
-#[allow(clippy::unused_async_trait_impl)]
-impl VfsFile for MemFile {
-    async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+impl MemFile {
+    fn read_at_now(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let inode = self.inode.lock();
         let offset = usize::try_from(offset)
             .map_err(|_| PagedbError::Io(std::io::Error::from(std::io::ErrorKind::InvalidInput)))?;
@@ -257,7 +237,7 @@ impl VfsFile for MemFile {
         Ok(n)
     }
 
-    async fn read_at_vectored(&self, reqs: &mut [ReadReq<'_>]) -> Result<()> {
+    fn read_at_vectored_now(&self, reqs: &mut [ReadReq<'_>]) -> Result<()> {
         let inode = self.inode.lock();
         for req in reqs.iter_mut() {
             let offset = usize::try_from(req.offset).map_err(|_| {
@@ -279,7 +259,7 @@ impl VfsFile for MemFile {
         Ok(())
     }
 
-    async fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<usize> {
+    fn write_at_now(&self, offset: u64, buf: &[u8]) -> Result<usize> {
         if !self.writable {
             return Err(PagedbError::ReadOnly);
         }
@@ -296,7 +276,7 @@ impl VfsFile for MemFile {
         Ok(buf.len())
     }
 
-    async fn write_at_vectored(&mut self, reqs: &[WriteReq<'_>]) -> Result<()> {
+    fn write_at_vectored_now(&self, reqs: &[WriteReq<'_>]) -> Result<()> {
         if !self.writable {
             return Err(PagedbError::ReadOnly);
         }
@@ -323,11 +303,7 @@ impl VfsFile for MemFile {
         Ok(())
     }
 
-    async fn sync(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    async fn truncate(&mut self, len: u64) -> Result<()> {
+    fn truncate_now(&self, len: u64) -> Result<()> {
         if !self.writable {
             return Err(PagedbError::ReadOnly);
         }
@@ -338,14 +314,94 @@ impl VfsFile for MemFile {
         Ok(())
     }
 
-    async fn len(&self) -> Result<u64> {
+    fn len_now(&self) -> Result<u64> {
         let inode = self.inode.lock();
         u64::try_from(inode.data.len())
             .map_err(|_| PagedbError::Io(std::io::Error::from(std::io::ErrorKind::InvalidInput)))
     }
+}
 
-    async fn is_empty(&self) -> Result<bool> {
-        Ok(self.len().await? == 0)
+impl Vfs for MemVfs {
+    type File = MemFile;
+    type LockHandle = MemLockHandle;
+
+    fn open(&self, path: &str, mode: OpenMode) -> impl Future<Output = Result<Self::File>> + Send {
+        ready(self.open_now(path, mode))
+    }
+
+    fn remove(&self, path: &str) -> impl Future<Output = Result<()>> + Send {
+        ready(self.remove_now(path))
+    }
+
+    fn hard_link(&self, from: &str, to: &str) -> impl Future<Output = Result<()>> + Send {
+        ready(self.hard_link_now(from, to))
+    }
+
+    fn rename(&self, from: &str, to: &str) -> impl Future<Output = Result<()>> + Send {
+        ready(self.rename_now(from, to))
+    }
+
+    fn list_dir(&self, path: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
+        ready(self.list_dir_now(path))
+    }
+
+    fn mkdir_all(&self, path: &str) -> impl Future<Output = Result<()>> + Send {
+        // No persistent directory entries to create, but the path still has to
+        // be a legal one: every other backend rejects an illegal path.
+        ready(canonical_native_path(path).map(|_| ()))
+    }
+
+    fn sync_dir(&self, path: &str) -> impl Future<Output = Result<()>> + Send {
+        // No durability semantics, but the same path contract applies.
+        ready(canonical_native_path(path).map(|_| ()))
+    }
+
+    fn lock_exclusive(&self, path: &str) -> impl Future<Output = Result<Self::LockHandle>> + Send {
+        ready(self.lock_exclusive_now(path))
+    }
+
+    fn lock_shared(&self, path: &str) -> impl Future<Output = Result<Self::LockHandle>> + Send {
+        ready(self.lock_shared_now(path))
+    }
+}
+
+impl VfsFile for MemFile {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> impl Future<Output = Result<usize>> + Send {
+        ready(self.read_at_now(offset, buf))
+    }
+
+    fn read_at_vectored(
+        &self,
+        reqs: &mut [ReadReq<'_>],
+    ) -> impl Future<Output = Result<()>> + Send {
+        ready(self.read_at_vectored_now(reqs))
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> impl Future<Output = Result<usize>> + Send {
+        ready(self.write_at_now(offset, buf))
+    }
+
+    fn write_at_vectored(
+        &mut self,
+        reqs: &[WriteReq<'_>],
+    ) -> impl Future<Output = Result<()>> + Send {
+        ready(self.write_at_vectored_now(reqs))
+    }
+
+    fn sync(&mut self) -> impl Future<Output = Result<()>> + Send {
+        ready(Ok(()))
+    }
+
+    fn truncate(&mut self, len: u64) -> impl Future<Output = Result<()>> + Send {
+        ready(self.truncate_now(len))
+    }
+
+    fn len(&self) -> impl Future<Output = Result<u64>> + Send {
+        ready(self.len_now())
+    }
+
+    fn is_empty(&self) -> impl Future<Output = Result<bool>> + Send {
+        ready(self.len_now().map(|len| len == 0))
     }
 
     fn supports_direct_io(&self) -> bool {

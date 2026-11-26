@@ -1,4 +1,4 @@
-//! Mode policy, sentinel acquisition, and public mode constructors.
+//! Mode policy and public mode constructors.
 
 use crate::crypto::SecretKey;
 use crate::errors::PagedbError;
@@ -11,6 +11,8 @@ use super::super::super::mode::{
     ACQUISITION_LOCK_PATH, DbMode, FROZEN_READERS_LOCK_PATH, OBSERVERS_LOCK_PATH, WRITER_LOCK_PATH,
 };
 use super::super::core::Db;
+use super::super::reader_table::ReaderTableRole;
+use super::sentinels::{acquire_interlocking_mode_lock, main_db_exists, sentinel_present};
 
 #[derive(Clone, Copy)]
 pub(super) enum PersistentAccess {
@@ -145,13 +147,35 @@ impl DbModeCapabilities {
     }
 
     #[must_use]
-    const fn long_lived_lock(self) -> LongLivedLock {
+    pub(super) const fn long_lived_lock(self) -> LongLivedLock {
         self.long_lived_lock
     }
 
     #[must_use]
     pub(in crate::txn::db) const fn allows_observer_retry(self) -> bool {
         self.allows_observer_retry
+    }
+
+    /// Whether the handle reuses storage, and so scans the reader table for
+    /// pins that observers hold. Only a writer-sentinel holder does.
+    #[must_use]
+    pub(in crate::txn::db) const fn scans_reader_table(self) -> bool {
+        matches!(self.long_lived_lock, LongLivedLock::Writer)
+    }
+
+    /// Whether the handle pins its view in the reader table. An observer
+    /// shares the store with a writer, so it does.
+    #[must_use]
+    pub(in crate::txn::db) const fn pins_in_reader_table(self) -> bool {
+        matches!(self.long_lived_lock, LongLivedLock::Observer)
+    }
+
+    /// Whether an open may create a missing sentinel file. A filesystem lock
+    /// creates its file. An observer writes nothing, and its locks exclude no
+    /// other mode, so it locks only the sentinels that already exist.
+    #[must_use]
+    const fn creates_sentinel_files(self) -> bool {
+        !matches!(self.long_lived_lock, LongLivedLock::Observer)
     }
 }
 
@@ -214,6 +238,9 @@ impl<V: Vfs + Clone> Db<V> {
     /// sentinel, from what is actually on disk — so two processes racing a
     /// first open cannot both bootstrap. `options.cipher` selects the cipher
     /// for a store this call creates and is ignored for one it finds.
+    ///
+    /// With `options.create_if_missing` off, a missing store returns
+    /// `PagedbError::NotFound` before any lock, file, or directory exists.
     pub async fn open(
         vfs: V,
         kek: impl Into<SecretKey>,
@@ -250,7 +277,28 @@ impl<V: Vfs + Clone> Db<V> {
         Self::open_with_mode(vfs, kek, None, page_size, realm, options, DbMode::ReadOnly).await
     }
 
-    /// Open a best-effort read-only view of a database that may have a writer.
+    /// Open a read-only view of a database that a writer can hold open too.
+    ///
+    /// The view is fixed at open: it reads the commit that was latest then.
+    /// A later commit by a writer stays invisible until the store is reopened.
+    ///
+    /// The handle holds one slot of the store's reader table for its life,
+    /// pinned at that commit. Every writer, in this process or another,
+    /// reuses no page that commit can reach and wipes no image it reads. A
+    /// slot frees when the handle drops or its process exits.
+    ///
+    /// A read never returns bytes a later commit wrote. A page whose birth
+    /// is above the pinned commit returns
+    /// [`PagedbError::PageNewerThanSnapshot`]. With the pin in place, only a
+    /// historical read can meet it: `begin_read_at` on a commit older than
+    /// the view, whose pages the writer's retention no longer keeps.
+    ///
+    /// The open writes only its slot record in `.readers/table`. It creates
+    /// the table and its slot lock file when no writer has created them. It
+    /// refuses a missing store with `PagedbError::NotFound` and creates no
+    /// sentinel file: on a filesystem VFS it locks only the sentinels already
+    /// present. It blocks no writer. With every slot held, it returns
+    /// [`PagedbError::ReaderTableFull`].
     pub async fn open_observer(
         vfs: V,
         kek: impl Into<SecretKey>,
@@ -279,7 +327,8 @@ impl<V: Vfs + Clone> Db<V> {
         mode: DbMode,
     ) -> Result<Self> {
         let capabilities = mode.open_capabilities();
-        let bootstraps = capabilities.bootstraps() && counterpart_kek.is_none();
+        let bootstraps =
+            capabilities.bootstraps() && counterpart_kek.is_none() && options.create_if_missing;
         let mut locks = Vec::new();
 
         // A missing database is a terminal error unless the open bootstraps.
@@ -289,7 +338,13 @@ impl<V: Vfs + Clone> Db<V> {
             return Err(PagedbError::NotFound);
         }
 
-        let acquisition = vfs.lock_exclusive(ACQUISITION_LOCK_PATH).await?;
+        let acquisition = if capabilities.creates_sentinel_files()
+            || sentinel_present(&vfs, ACQUISITION_LOCK_PATH).await?
+        {
+            Some(vfs.lock_exclusive(ACQUISITION_LOCK_PATH).await?)
+        } else {
+            None
+        };
         let main_db_exists = {
             let exists = main_db_exists(&vfs).await?;
             if !exists && !bootstraps {
@@ -333,117 +388,211 @@ impl<V: Vfs + Clone> Db<V> {
         // the commit path this flag guards; ReadOnly/Observer hold a
         // different sentinel kind and never write.
         db.lock_required = capabilities.allows_user_writes();
+        // An existing store joined the reader table before its recovery ran.
+        // A store this call created joins here.
+        if capabilities.scans_reader_table() && matches!(db.reader_table, ReaderTableRole::Detached)
+        {
+            db.join_reader_table_as_writer().await?;
+        }
         Ok(db)
     }
 }
 
-async fn main_db_exists<V: Vfs>(vfs: &V) -> Result<bool> {
-    match vfs.open("/main.db", OpenMode::Read).await {
-        Ok(file) => {
-            drop(file);
-            Ok(true)
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use crate::vfs::memory::MemVfs;
+    use crate::vfs::open_default;
+    use crate::{Db, DbMode, OpenOptions, PagedbError, RealmId};
+
+    use super::{OBSERVERS_LOCK_PATH, OpenMode, Vfs};
+
+    const PAGE: usize = 4096;
+    const KEK: [u8; 32] = [0x51; 32];
+    const REALM: RealmId = RealmId::new([0x51; 16]);
+
+    /// Every file under `root`, keyed by its path, with its bytes.
+    fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files.insert(path.clone(), Vec::new());
+                    pending.push(path);
+                } else {
+                    files.insert(path.clone(), std::fs::read(&path).unwrap());
+                }
+            }
         }
-        Err(PagedbError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+        files
     }
-}
 
-pub(super) async fn acquire_interlocking_mode_lock<V: Vfs>(
-    vfs: &V,
-    capabilities: DbModeCapabilities,
-    locks: &mut Vec<V::LockHandle>,
-) -> Result<()> {
-    match capabilities.long_lived_lock() {
-        LongLivedLock::Writer => {
-            let frozen_probe =
-                vfs.lock_exclusive(FROZEN_READERS_LOCK_PATH)
-                    .await
-                    .map_err(|error| {
-                        map_lock_contention(error, || {
-                            crate::diag::lock_rejected(
-                                "writer",
-                                FROZEN_READERS_LOCK_PATH,
-                                "readers_present",
-                            );
-                            PagedbError::ReadersPresent
-                        })
-                    })?;
-            drop(frozen_probe);
-            acquire_long_lived_lock(vfs, LongLivedLock::Writer, locks).await
-        }
-        LongLivedLock::FrozenReader => {
-            let writer_probe = vfs
-                .lock_exclusive(WRITER_LOCK_PATH)
-                .await
-                .map_err(|error| {
-                    map_lock_contention(error, || {
-                        crate::diag::lock_rejected(
-                            "frozen_reader",
-                            WRITER_LOCK_PATH,
-                            "writer_present",
-                        );
-                        PagedbError::WriterPresent
-                    })
-                })?;
-            drop(writer_probe);
-            acquire_long_lived_lock(vfs, LongLivedLock::FrozenReader, locks).await
-        }
-        LongLivedLock::Observer => {
-            acquire_long_lived_lock(vfs, LongLivedLock::Observer, locks).await
-        }
+    async fn seeded_store(root: &Path) {
+        let db = Db::open(
+            open_default(root).unwrap(),
+            KEK,
+            PAGE,
+            REALM,
+            OpenOptions::default(),
+        )
+        .await
+        .unwrap();
+        let mut write = db.begin_write().await.unwrap();
+        write.put(b"key", b"value").await.unwrap();
+        write.commit().await.unwrap();
     }
-}
 
-async fn acquire_long_lived_lock<V: Vfs>(
-    vfs: &V,
-    lock: LongLivedLock,
-    locks: &mut Vec<V::LockHandle>,
-) -> Result<()> {
-    let handle = match lock {
-        LongLivedLock::Writer => vfs
-            .lock_exclusive(WRITER_LOCK_PATH)
+    #[tokio::test(flavor = "current_thread")]
+    async fn writer_open_without_create_refuses_a_missing_memory_store() {
+        let vfs = MemVfs::new();
+        let options = OpenOptions::default().with_create_if_missing(false);
+        let error = Db::open(vfs.clone(), KEK, PAGE, REALM, options)
             .await
-            .map_err(|error| {
-                map_lock_contention(error, || {
-                    crate::diag::lock_rejected("writer", WRITER_LOCK_PATH, "already_open");
-                    PagedbError::AlreadyOpen
-                })
-            })?,
-        LongLivedLock::FrozenReader => {
-            vfs.lock_shared(FROZEN_READERS_LOCK_PATH)
+            .err()
+            .unwrap();
+        assert!(matches!(error, PagedbError::NotFound), "{error:?}");
+        assert!(vfs.open("/main.db", OpenMode::Read).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn writer_open_without_create_leaves_no_directory_or_file() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("store");
+        let options = OpenOptions::default().with_create_if_missing(false);
+        let error = Db::open(open_default(&root).unwrap(), KEK, PAGE, REALM, options)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, PagedbError::NotFound), "{error:?}");
+        assert!(
+            !root.exists(),
+            "a refused open must not create the store directory"
+        );
+        assert!(!Db::exists(&open_default(&root).unwrap()).await.unwrap());
+        assert!(
+            !root.exists(),
+            "the existence probe must not create the directory"
+        );
+        assert!(snapshot(parent.path()).is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn writer_open_without_create_reopens_an_existing_store() {
+        let dir = tempfile::tempdir().unwrap();
+        seeded_store(dir.path()).await;
+        assert!(
+            Db::exists(&open_default(dir.path()).unwrap())
                 .await
-                .map_err(|error| {
-                    map_lock_contention(error, || {
-                        crate::diag::lock_rejected(
-                            "frozen_reader",
-                            FROZEN_READERS_LOCK_PATH,
-                            "already_locked",
-                        );
-                        PagedbError::AlreadyLocked
-                    })
-                })?
-        }
-        LongLivedLock::Observer => vfs
-            .lock_shared(OBSERVERS_LOCK_PATH)
+                .unwrap()
+        );
+        let options = OpenOptions::default().with_create_if_missing(false);
+        let db = Db::open(open_default(dir.path()).unwrap(), KEK, PAGE, REALM, options)
             .await
-            .map_err(|error| {
-                map_lock_contention(error, || {
-                    crate::diag::lock_rejected("observer", OBSERVERS_LOCK_PATH, "already_locked");
-                    PagedbError::AlreadyLocked
-                })
-            })?,
-    };
-    locks.push(handle);
-    Ok(())
-}
+            .unwrap();
+        assert_eq!(db.mode(), DbMode::Standalone);
+        let read = db.begin_read().await.unwrap();
+        assert_eq!(
+            read.get(b"key").await.unwrap().as_deref(),
+            Some(b"value".as_slice())
+        );
+    }
 
-pub(super) fn map_lock_contention(
-    error: PagedbError,
-    on_contention: impl FnOnce() -> PagedbError,
-) -> PagedbError {
-    if matches!(error, PagedbError::AlreadyLocked) {
-        on_contention()
-    } else {
-        error
+    #[tokio::test(flavor = "current_thread")]
+    async fn observer_open_writes_nothing_to_a_closed_store() {
+        let dir = tempfile::tempdir().unwrap();
+        seeded_store(dir.path()).await;
+        let before = snapshot(dir.path());
+        assert!(!before.contains_key(&dir.path().join(OBSERVERS_LOCK_PATH)));
+        {
+            let observer = Db::open_observer(
+                open_default(dir.path()).unwrap(),
+                KEK,
+                PAGE,
+                REALM,
+                OpenOptions::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(observer.mode(), DbMode::Observer);
+            let read = observer.begin_read().await.unwrap();
+            assert_eq!(
+                read.get(b"key").await.unwrap().as_deref(),
+                Some(b"value".as_slice())
+            );
+        }
+        // The slot record is the one write an observer makes.
+        let table = dir.path().join(".readers").join("table");
+        let mut after = snapshot(dir.path());
+        let mut before = before;
+        assert_eq!(
+            after.remove(&table).map(|bytes| bytes.len()),
+            before.remove(&table).map(|bytes| bytes.len())
+        );
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn observer_open_beside_a_live_writer_leaves_its_writes_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Db::open(
+            open_default(dir.path()).unwrap(),
+            KEK,
+            PAGE,
+            REALM,
+            OpenOptions::default(),
+        )
+        .await
+        .unwrap();
+        let mut write = writer.begin_write().await.unwrap();
+        write.put(b"key", b"value").await.unwrap();
+        write.commit().await.unwrap();
+        let files = snapshot(dir.path()).into_keys().collect::<Vec<_>>();
+
+        let observer = Db::open_observer(
+            open_default(dir.path()).unwrap(),
+            KEK,
+            PAGE,
+            REALM,
+            OpenOptions::default(),
+        )
+        .await
+        .unwrap();
+        let read = observer.begin_read().await.unwrap();
+        assert_eq!(
+            read.get(b"key").await.unwrap().as_deref(),
+            Some(b"value".as_slice())
+        );
+        drop(read);
+        assert_eq!(snapshot(dir.path()).into_keys().collect::<Vec<_>>(), files);
+
+        let mut write = writer.begin_write().await.unwrap();
+        write.put(b"later", b"commit").await.unwrap();
+        write.commit().await.unwrap();
+        assert!(matches!(
+            observer.begin_write().await.err(),
+            Some(PagedbError::WrongMode { .. })
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn observer_open_refuses_a_missing_store_without_creating_it() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("store");
+        let error = Db::open_observer(
+            open_default(&root).unwrap(),
+            KEK,
+            PAGE,
+            REALM,
+            OpenOptions::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(error, PagedbError::NotFound), "{error:?}");
+        assert!(!root.exists());
     }
 }

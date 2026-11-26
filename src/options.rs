@@ -82,6 +82,7 @@ impl Default for RetainPolicy {
 /// | `observer_retry_count` | 3 |
 /// | `cipher` | `Aes256Gcm` |
 /// | `secure_delete` | `false` |
+/// | `create_if_missing` | `true` |
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
@@ -176,6 +177,14 @@ pub struct OpenOptions {
     ///
     /// Read once at open. Default: `false`.
     pub secure_delete: bool,
+
+    /// Create the database when the VFS holds none. Default: `true`.
+    ///
+    /// With `false`, [`Db::open`](crate::Db::open) on a VFS without
+    /// `main.db` returns [`PagedbError::NotFound`](crate::PagedbError::NotFound).
+    /// That open writes nothing: no sentinel file, no directory, no header.
+    /// Read-only and observer opens never create a database, whatever this says.
+    pub create_if_missing: bool,
 }
 
 impl Default for OpenOptions {
@@ -192,6 +201,7 @@ impl Default for OpenOptions {
             anchor_budget: crate::crypto::nonce::DEFAULT_ANCHOR_BUDGET,
             cipher: CipherId::Aes256Gcm,
             secure_delete: false,
+            create_if_missing: true,
         }
     }
 }
@@ -279,6 +289,14 @@ impl OpenOptions {
     #[must_use]
     pub fn with_secure_delete(mut self, v: bool) -> Self {
         self.secure_delete = v;
+        self
+    }
+
+    /// Choose whether a writer open creates a missing database. See
+    /// [`OpenOptions::create_if_missing`].
+    #[must_use]
+    pub fn with_create_if_missing(mut self, v: bool) -> Self {
+        self.create_if_missing = v;
         self
     }
 }

@@ -208,6 +208,7 @@ mod tests {
             page_id: 42,
             realm_id: RealmId([1; 16]),
             segment_id: [0; 16],
+            birth: 0,
         });
         let nonce = Nonce::from_parts([0xDE; 6], 1);
         (aes, cc, pt, aad, nonce)
@@ -298,6 +299,7 @@ mod tests {
             page_id: 43, // <- different
             realm_id: RealmId([1; 16]),
             segment_id: [0; 16],
+            birth: 0,
         });
         for cipher in [&aes, &cc, &p] {
             let mut buf = b"hello".to_vec();

@@ -1,8 +1,9 @@
 //! Proving a retained row stale from the seal order of its pages.
 //!
-//! The AAD binds page id and kind and no commit id. A page overwritten after a
-//! row's commit therefore still authenticates under that row, and `begin_read_at`
-//! returns newer bytes with no error. The envelope's nonce counter can show this.
+//! The AAD binds a page's birth, the commit that wrote it. A page overwritten
+//! after a row's commit carries a later birth, so a read under that row returns
+//! `PageNewerThanSnapshot`. The envelope's nonce counter shows the same overwrite
+//! before any reader meets it, so an apply or a rekey can prune the row durably.
 //!
 //! # The proof
 //!

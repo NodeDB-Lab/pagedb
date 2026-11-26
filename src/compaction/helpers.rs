@@ -171,7 +171,7 @@ pub(super) async fn replace_segment_compact<V: Vfs + Clone>(
     let value = Catalog::encode_segment_meta(new_meta);
 
     let unpublished = db.discard_unpublished_pages_on_drop();
-    let mut cat_tree = BTree::open(
+    let mut cat_tree = BTree::open_rewrite(
         db.pager.clone(),
         db.realm_id,
         state.catalog_root_page_id,
@@ -259,7 +259,7 @@ pub(super) async fn replace_segment_compact<V: Vfs + Clone>(
 
     let effects = segment_swap_effects(old_segment_id, &new_meta.segment_id);
     let _ = db
-        .finish_durable_commit_visible(visibility, state, commit, counter_anchor, &effects)
+        .finish_durable_commit_visible(visibility, state, commit, counter_anchor, &effects, None)
         .await?;
     publish.disarm();
     Ok(())
@@ -278,6 +278,18 @@ fn segment_swap_effects(old_id: &[u8; 16], new_id: &[u8; 16]) -> [SegmentSideEff
     ]
 }
 
+/// Per-commit values for [`make_header_fields`].
+#[derive(Clone, Copy)]
+pub(super) struct HeaderFieldsParams {
+    pub(super) new_commit_id: u64,
+    pub(super) new_seq: u64,
+    pub(super) counter_anchor: u64,
+    pub(super) new_root: u64,
+    pub(super) new_cat_root: u64,
+    pub(super) new_next: u64,
+    pub(super) free_list_root_page_id: u64,
+}
+
 /// Build [`MainDbHeaderFields`] for a compaction commit.
 ///
 /// Compaction relocates/truncates pages, so it discards the commit-history
@@ -287,18 +299,20 @@ fn segment_swap_effects(old_id: &[u8; 16], new_id: &[u8; 16]) -> [SegmentSideEff
 /// would read garbage. `free_list_root` is supplied by the caller: an
 /// intermediate step preserves the still-valid chain; the final dense repack
 /// passes 0 (the relocated layout starts with an empty free-list).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn make_header_fields<V: Vfs + Clone>(
     db: &Db<V>,
     state: &WriterState,
-    new_commit_id: u64,
-    new_seq: u64,
-    counter_anchor: u64,
-    new_root: u64,
-    new_cat_root: u64,
-    new_next: u64,
-    free_list_root_page_id: u64,
+    params: &HeaderFieldsParams,
 ) -> MainDbHeaderFields {
+    let HeaderFieldsParams {
+        new_commit_id,
+        new_seq,
+        counter_anchor,
+        new_root,
+        new_cat_root,
+        new_next,
+        free_list_root_page_id,
+    } = *params;
     // The repack's header. `commit_swap` empties history and free list in `state`.
     let mut catalog_root_bytes = [0u8; 16];
     catalog_root_bytes[..8].copy_from_slice(&new_cat_root.to_le_bytes());

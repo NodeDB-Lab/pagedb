@@ -99,6 +99,7 @@ async fn rewrite_first_index_page(
         page_id,
         realm_id: REALM,
         segment_id: meta.segment_id,
+        birth: crate::crypto::aad::NO_BIRTH,
     });
     open_data_page(&mut page, &aad, &cipher).unwrap();
     rewrite(body_mut(&mut page));

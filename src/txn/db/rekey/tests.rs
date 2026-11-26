@@ -311,9 +311,10 @@ async fn rekey_aad_misroute_across_epoch() {
         page_id,
         realm_id: realm,
         segment_id: MAIN_DB_SEGMENT_ID,
+        birth: 0,
     });
     let mut buf = vec![0u8; PAGE];
-    buf[24..29].copy_from_slice(b"hello");
+    buf[crate::pager::format::data_page::HEADER_LEN..][..5].copy_from_slice(b"hello");
     seal_data_page(&mut buf, PageKind::BTreeLeaf, 0, 0, &nonce, &aad0, &cipher0).unwrap();
 
     // Attempt to open with AAD claiming epoch 1 — must fail.
@@ -324,6 +325,7 @@ async fn rekey_aad_misroute_across_epoch() {
         page_id,
         realm_id: realm,
         segment_id: MAIN_DB_SEGMENT_ID,
+        birth: 0,
     });
     let mut buf_clone = buf.clone();
     let err = open_data_page(&mut buf_clone, &aad1, &cipher1).unwrap_err();

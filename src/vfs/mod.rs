@@ -21,6 +21,8 @@ pub mod iocp;
     all(target_os = "android", not(target_arch = "arm")),
 ))]
 pub mod iouring;
+#[cfg(any(test, all(target_arch = "wasm32", feature = "opfs")))]
+pub(crate) mod js_number;
 pub mod memory;
 #[cfg(any(
     target_os = "linux",

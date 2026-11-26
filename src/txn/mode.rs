@@ -10,8 +10,9 @@ pub enum DbMode {
     Follower,
     /// Read-only on a frozen-snapshot directory. Holds shared `.frozen_readers.lock`.
     ReadOnly,
-    /// Best-effort read-only on a directory where a writer may be active.
-    /// Holds shared `.observers.lock`.
+    /// Read-only on a directory where a writer can be active. The view is
+    /// fixed at open. Holds shared `.observers.lock` and one reader-table
+    /// slot, which keeps every writer off the pages its commit reaches.
     Observer,
 }
 

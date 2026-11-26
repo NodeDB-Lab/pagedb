@@ -123,30 +123,19 @@ pub(super) async fn recover_open_state<V: Vfs + Clone>(
         (state.catalog_root_page_id, state.next_page_id)
     };
     let recovery_commit = db.latest_commit().0;
+    let scan = crate::recovery::CatalogScan {
+        vfs: &*db.vfs,
+        pager: db.pager.clone(),
+        db_realm_id: db.realm_id,
+        catalog_root_page_id,
+        next_page_id,
+        page_size: db.page_size,
+        parent_file_id: db.file_id,
+    };
     if capabilities.runs_standalone_recovery() {
-        crate::recovery::repair_catalog(
-            &*db.vfs,
-            db.pager.clone(),
-            db.realm_id,
-            catalog_root_page_id,
-            next_page_id,
-            db.page_size,
-            db.file_id,
-            recovery_commit,
-        )
-        .await?;
+        crate::recovery::repair_catalog(scan, recovery_commit).await?;
     } else {
-        crate::recovery::verify_catalog(
-            &*db.vfs,
-            db.pager.clone(),
-            db.realm_id,
-            catalog_root_page_id,
-            next_page_id,
-            db.page_size,
-            db.file_id,
-            recovery_commit,
-        )
-        .await?;
+        crate::recovery::verify_catalog(scan).await?;
     }
 
     db.validate_counter_rows(catalog_root_page_id, next_page_id)

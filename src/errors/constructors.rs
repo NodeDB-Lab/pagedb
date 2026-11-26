@@ -341,6 +341,22 @@ impl PagedbError {
         }
     }
 
+    /// Canonical constructor for a page written after the reader's pinned commit.
+    #[must_use]
+    pub const fn page_newer_than_snapshot(page_id: u64, birth: u64, pinned: u64) -> Self {
+        Self::PageNewerThanSnapshot {
+            page_id,
+            birth: CommitId(birth),
+            pinned: CommitId(pinned),
+        }
+    }
+
+    /// Canonical constructor for a reader table with no free slot.
+    #[must_use]
+    pub const fn reader_table_full(slots: u32) -> Self {
+        Self::ReaderTableFull { slots }
+    }
+
     /// Canonical constructor for quota errors.
     #[must_use]
     pub fn quota(realm: RealmId, kind: QuotaKind, used: u64, limit: u64) -> Self {

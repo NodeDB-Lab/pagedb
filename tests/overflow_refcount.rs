@@ -127,10 +127,10 @@ async fn inline_and_overflow_coexist() {
 async fn overflow_chain_three_pages() {
     let db = fresh_db().await;
 
-    // Root capacity: 4096 - 40 - 16 = 4040 bytes.
-    // Chain page capacity: 4096 - 40 - 12 = 4044 bytes.
-    // 12 500 bytes: root(4040) + chain(4044) + chain(4416 > 4044) — so 3 pages.
-    let value = vec![0xFFu8; 12_500];
+    // Root capacity: 4096 - 48 - 16 = 4032 bytes.
+    // Chain page capacity: 4096 - 48 - 12 = 4036 bytes.
+    // 12 000 bytes: root (4032) and two chain pages (4036, 3932).
+    let value = vec![0xFFu8; 12_000];
 
     {
         let mut txn = db.begin_write().await.unwrap();

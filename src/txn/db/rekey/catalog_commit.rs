@@ -64,7 +64,7 @@ impl<V: Vfs + Clone> Db<V> {
         header_epoch: u64,
         header_hk: &DerivedKey,
     ) -> Result<()> {
-        let mut tree = BTree::open(
+        let mut tree = BTree::open_rewrite(
             self.pager.clone(),
             self.realm_id,
             state.catalog_root_page_id,
@@ -103,7 +103,7 @@ impl<V: Vfs + Clone> Db<V> {
         if state.catalog_root_page_id == 0 {
             return Ok(());
         }
-        let mut tree = BTree::open(
+        let mut tree = BTree::open_rewrite(
             self.pager.clone(),
             self.realm_id,
             state.catalog_root_page_id,
@@ -210,7 +210,7 @@ impl<V: Vfs + Clone> Db<V> {
             state.commit_history_count = history.entry_count;
         }
         let outcome = self
-            .finish_durable_commit(state, commit, counter_anchor, effects)
+            .finish_durable_commit(state, commit, counter_anchor, effects, None)
             .await;
         // An error above poisoned the handle itself, with the first cause.
         publish.disarm();

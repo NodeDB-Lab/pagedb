@@ -22,31 +22,23 @@ use crate::{RealmId, Result};
 /// how many segments the store has linked.
 const SEGMENT_ROW_BATCH: usize = 256;
 
+/// Inputs that locate and authenticate the catalog segment rows at open.
+pub struct CatalogScan<'a, V: Vfs + Clone> {
+    pub vfs: &'a V,
+    pub pager: Arc<Pager<V>>,
+    pub db_realm_id: RealmId,
+    pub catalog_root_page_id: u64,
+    pub next_page_id: u64,
+    pub page_size: usize,
+    pub parent_file_id: [u8; 16],
+}
+
 /// Authenticate catalog-referenced segment files without mutating persistent
 /// state. Returns `Unsupported` when completing publication or orphan cleanup
 /// would be required.
-#[allow(clippy::too_many_arguments)]
-pub async fn verify_catalog<V: Vfs + Clone>(
-    vfs: &V,
-    pager: Arc<Pager<V>>,
-    db_realm_id: RealmId,
-    catalog_root_page_id: u64,
-    next_page_id: u64,
-    page_size: usize,
-    parent_file_id: [u8; 16],
-    _recovery_commit: u64,
-) -> Result<Vec<[u8; 16]>> {
-    let expected = verify_catalog_entries(
-        vfs,
-        pager,
-        db_realm_id,
-        catalog_root_page_id,
-        next_page_id,
-        page_size,
-        parent_file_id,
-        false,
-    )
-    .await?;
+pub async fn verify_catalog<V: Vfs + Clone>(scan: CatalogScan<'_, V>) -> Result<Vec<[u8; 16]>> {
+    let vfs = scan.vfs;
+    let expected = verify_catalog_entries(scan, false).await?;
     if has_orphans(vfs, &expected).await? {
         return Err(PagedbError::Unsupported);
     }
@@ -55,19 +47,22 @@ pub async fn verify_catalog<V: Vfs + Clone>(
 
 /// Authenticate catalog-referenced segment files, then complete only an
 /// authenticated staged publication and sweep catalog-unreferenced files.
-#[allow(clippy::too_many_arguments)]
 pub async fn repair_catalog<V: Vfs + Clone>(
-    vfs: &V,
-    pager: Arc<Pager<V>>,
-    db_realm_id: RealmId,
-    catalog_root_page_id: u64,
-    next_page_id: u64,
-    page_size: usize,
-    parent_file_id: [u8; 16],
+    scan: CatalogScan<'_, V>,
     recovery_commit: u64,
 ) -> Result<Vec<[u8; 16]>> {
-    let removal = pager.file_removal();
-    let expected = verify_catalog_entries(
+    let vfs = scan.vfs;
+    let removal = scan.pager.file_removal();
+    let expected = verify_catalog_entries(scan, true).await?;
+    sweep_orphans(vfs, &expected, recovery_commit, removal).await?;
+    Ok(expected)
+}
+
+async fn verify_catalog_entries<V: Vfs + Clone>(
+    scan: CatalogScan<'_, V>,
+    repair: bool,
+) -> Result<Vec<[u8; 16]>> {
+    let CatalogScan {
         vfs,
         pager,
         db_realm_id,
@@ -75,24 +70,7 @@ pub async fn repair_catalog<V: Vfs + Clone>(
         next_page_id,
         page_size,
         parent_file_id,
-        true,
-    )
-    .await?;
-    sweep_orphans(vfs, &expected, recovery_commit, removal).await?;
-    Ok(expected)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn verify_catalog_entries<V: Vfs + Clone>(
-    vfs: &V,
-    pager: Arc<Pager<V>>,
-    db_realm_id: RealmId,
-    catalog_root_page_id: u64,
-    next_page_id: u64,
-    page_size: usize,
-    parent_file_id: [u8; 16],
-    repair: bool,
-) -> Result<Vec<[u8; 16]>> {
+    } = scan;
     if catalog_root_page_id == 0 {
         return Ok(Vec::new());
     }
@@ -322,7 +300,7 @@ mod tests {
     use crate::vfs::{FileRemoval, Vfs, VfsFile};
     use crate::{RealmId, btree::BTree};
 
-    use super::{repair_catalog, sweep_orphans};
+    use super::{CatalogScan, repair_catalog, sweep_orphans};
 
     fn segment_id(value: u64) -> [u8; 16] {
         let mut id = [0; 16];
@@ -379,13 +357,15 @@ mod tests {
         drop(marker_file);
 
         let error = repair_catalog(
-            &vfs,
-            pager,
-            realm,
-            tree.root_page_id(),
-            tree.next_page_id(),
-            PAGE_SIZE,
-            parent_file_id,
+            CatalogScan {
+                vfs: &vfs,
+                pager,
+                db_realm_id: realm,
+                catalog_root_page_id: tree.root_page_id(),
+                next_page_id: tree.next_page_id(),
+                page_size: PAGE_SIZE,
+                parent_file_id,
+            },
             1,
         )
         .await

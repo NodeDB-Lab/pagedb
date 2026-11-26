@@ -52,6 +52,16 @@ impl<V: Vfs> Pager<V> {
         retired.is_empty()
     }
 
+    /// Make `file` the cached `main.db` handle, so every read binds that file.
+    ///
+    /// An observer passes the handle it read the header through. A later
+    /// rename over `main.db` then leaves its reads on the image its header
+    /// describes.
+    pub(crate) async fn adopt_main_handle(&self, file: V::File) {
+        let mut files = self.files.lock().await;
+        files.insert(FileKey::Main, Arc::new(AsyncMutex::new(file)));
+    }
+
     /// The cached handle for `file`, opening and caching one on a miss.
     ///
     /// An open that overlaps a handle invalidation can bind the replaced file.

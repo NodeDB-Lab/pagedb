@@ -76,7 +76,10 @@ impl<V: Vfs + Clone> Db<V> {
     /// because a commit-time retirement already deleted the file. Counting the
     /// latter would report space freed that this call did not free.
     async fn reclaim_pending_tombstone(&self, entry: &PendingTombstone) -> Result<Option<u64>> {
-        if self.segment_id_is_reader_pinned(entry.segment_id).await? {
+        if self
+            .segment_retirement_pinned(entry.segment_id, entry.commit_id)
+            .await?
+        {
             self.enqueue_pending_tombstone(entry.clone());
             return Ok(None);
         }

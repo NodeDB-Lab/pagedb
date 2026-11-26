@@ -1,17 +1,14 @@
 //! Pure path helpers for the OPFS VFS root-prefixing scheme.
 //!
-//! The OPFS backend only compiles for `wasm32 + opfs`, but the rooting logic is
-//! plain string manipulation. Keeping it here as target-independent free
-//! functions lets it be unit-tested on the host even though the rest of the
-//! backend cannot be. `OpfsVfs` (wasm) is the sole production caller, so on
-//! every other target these are legitimately dead — hence the `allow`.
+//! The helpers are plain string code, so host unit tests cover them. They
+//! compile for tests and for `wasm32` with the `opfs` feature, where `OpfsVfs`
+//! calls them.
 
 /// Normalise a caller-supplied root directory into a single leading-slash
 /// prefix, or the empty string when no rooting is requested.
 ///
 /// Surrounding slashes are trimmed: `"db"`, `"/db"`, and `"/db/"` all map to
 /// `"/db"`; `""`, `"/"`, and `"///"` map to `""` (legacy origin-root layout).
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "opfs")), allow(dead_code))]
 pub(super) fn normalize_root(root: &str) -> String {
     let trimmed = root.trim_matches('/');
     if trimmed.is_empty() {
@@ -29,7 +26,6 @@ pub(super) fn normalize_root(root: &str) -> String {
 /// separator, so the result is correct whether `path` arrives absolute
 /// (`/main.db`) or relative (`main.db`) — it never glues into `/dbmain.db`. An
 /// empty `root` returns `path` unchanged, preserving the legacy layout exactly.
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "opfs")), allow(dead_code))]
 pub(super) fn join_root(root: &str, path: &str) -> String {
     if root.is_empty() {
         path.to_string()

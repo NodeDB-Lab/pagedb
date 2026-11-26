@@ -2,6 +2,7 @@
 //! and the nonce generators. Exposes read/write/flush primitives to the B+
 //! tree and segment managers.
 
+mod birth;
 mod config;
 mod flush;
 mod guard;
@@ -18,6 +19,7 @@ mod tests;
 mod write;
 
 pub use crate::pager::cache::FileKey;
+pub(crate) use birth::BirthScope;
 pub use config::PagerConfig;
 pub(crate) use flush::RebuildImage;
 pub use guard::PageGuard;

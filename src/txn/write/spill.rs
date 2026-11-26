@@ -104,6 +104,7 @@ impl<V: Vfs + Clone> SpillScope<'_, '_, V> {
             page_id: segment_index,
             realm_id,
             segment_id: file_id,
+            birth: crate::crypto::aad::NO_BIRTH,
         });
 
         let mut body = bytes.to_vec();
@@ -197,6 +198,7 @@ impl<V: Vfs + Clone> SpillScope<'_, '_, V> {
             page_id: handle.0,
             realm_id: self.txn.db.realm_id,
             segment_id: self.txn.db.file_id,
+            birth: crate::crypto::aad::NO_BIRTH,
         });
 
         cipher.decrypt(&nonce, &aad, body, &tag)?;

@@ -7,15 +7,20 @@ use crate::catalog::codec::{Catalog, SegmentMeta};
 use crate::errors::PagedbError;
 use crate::pager::PageGuard;
 use crate::segment::reader::SegmentReader;
-use crate::txn::db::Db;
 use crate::vfs::Vfs;
 use crate::{CommitId, RealmId, Result, ScanBatch};
+
+use super::db_ref::DbRef;
 
 /// A snapshot-isolated read handle. Holds the `BTree` root and allocation
 /// cursor at the time the transaction was opened. Unregisters automatically
 /// on drop.
+///
+/// A handle from [`Db::begin_read`](crate::Db::begin_read) borrows its `Db`.
+/// A handle from [`Db::begin_read_owned`](crate::Db::begin_read_owned) shares
+/// it through an `Arc` and is an [`OwnedReadTxn`].
 pub struct ReadTxn<'db, V: Vfs + Clone> {
-    db: &'db Db<V>,
+    db: DbRef<'db, V>,
     commit_id: CommitId,
     root_page_id: u64,
     next_page_id: u64,
@@ -27,7 +32,7 @@ pub struct ReadTxn<'db, V: Vfs + Clone> {
 
 impl<'db, V: Vfs + Clone> ReadTxn<'db, V> {
     pub(crate) fn new(
-        db: &'db Db<V>,
+        db: DbRef<'db, V>,
         commit_id: CommitId,
         root_page_id: u64,
         next_page_id: u64,
@@ -66,23 +71,28 @@ impl<'db, V: Vfs + Clone> ReadTxn<'db, V> {
         self.root_page_id
     }
 
+    /// The data tree at the pinned commit. Each page read rejects a page a
+    /// later commit wrote.
     fn tree(&self) -> BTree<V> {
-        BTree::open(
+        BTree::open_snapshot(
             self.db.pager.clone(),
             self.db.realm_id,
             self.root_page_id,
             self.next_page_id,
             self.db.page_size,
+            self.commit_id,
         )
     }
 
+    /// The catalog tree at the pinned commit, with the same birth check.
     fn catalog_tree(&self) -> BTree<V> {
-        BTree::open(
+        BTree::open_snapshot(
             self.db.pager.clone(),
             self.db.realm_id,
             self.catalog_root_page_id,
             self.next_page_id,
             self.db.page_size,
+            self.commit_id,
         )
     }
 
@@ -303,6 +313,9 @@ impl<'db, V: Vfs + Clone> ReadTxn<'db, V> {
         self.db.realm_id
     }
 }
+
+/// A read transaction that owns a share of its `Db` and holds no borrow.
+pub type OwnedReadTxn<V> = ReadTxn<'static, V>;
 
 impl<V: Vfs + Clone> Drop for ReadTxn<'_, V> {
     fn drop(&mut self) {

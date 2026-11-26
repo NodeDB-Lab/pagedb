@@ -237,7 +237,7 @@ impl Leaf {
         }
     }
 
-    /// True iff encoding `self` into a body of `page_size - 40` bytes fits.
+    /// True iff encoding `self` into a body of `page_size - 48` bytes fits.
     #[must_use]
     pub fn fits(&self, page_size: usize) -> bool {
         Self::slice_fits(&self.records, page_size)

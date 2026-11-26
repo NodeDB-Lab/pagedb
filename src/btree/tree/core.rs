@@ -1,6 +1,5 @@
 //! `BTree` — the `CoW` shadow-paging B+ tree.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -17,6 +16,8 @@ use crate::btree::node::{NodeKind, OFF_DUAL_USE, body_capacity, read_header, wri
 use crate::btree::overflow;
 use crate::btree::tree::page_source::PageSource;
 
+pub(super) use super::seen::SeenPageIds;
+
 /// Encoded size a value of `value_len` bytes will occupy in a leaf record,
 /// computed before the value is built.
 ///
@@ -30,74 +31,6 @@ fn stored_leaf_value_encoded_size(value_len: usize, page_size: usize) -> Result<
         2usize
             .checked_add(value_len)
             .ok_or(PagedbError::PayloadTooLarge)
-    }
-}
-
-/// A descent reached a page twice, or followed a zero child pointer.
-///
-/// Both mean the pointer graph has no terminator, which no honest writer can
-/// produce. Named for the walk rather than reported as a generic header
-/// failure, so `fsck` can say which page repeated and in which structure.
-pub(super) fn malformed_btree_topology(structure: &'static str, page_id: u64) -> PagedbError {
-    PagedbError::page_chain_cycle(structure, page_id)
-}
-
-// Keep common shallow descents stack-only and small; deeper trees spill into
-// the exact set instead of weakening cycle detection.
-const INLINE_SEEN_PAGE_IDS: usize = 4;
-
-/// Duplicate-page detector for B-tree descents. Shallow trees stay on the
-/// inline array; deeper trees preserve exact detection through the overflow set.
-pub(super) struct SeenPageIds {
-    /// Which walk this is, so a rejection can name the structure it was in.
-    structure: &'static str,
-    inline: [u64; INLINE_SEEN_PAGE_IDS],
-    len: usize,
-    overflow: Option<BTreeSet<u64>>,
-}
-
-impl SeenPageIds {
-    pub(super) fn new(structure: &'static str) -> Self {
-        Self {
-            structure,
-            inline: [0; INLINE_SEEN_PAGE_IDS],
-            len: 0,
-            overflow: None,
-        }
-    }
-
-    pub(super) fn from_existing(structure: &'static str, path: &[u64]) -> Result<Self> {
-        let mut seen = Self::new(structure);
-        for &page_id in path {
-            seen.insert(page_id)?;
-        }
-        Ok(seen)
-    }
-
-    pub(super) fn insert(&mut self, page_id: u64) -> Result<()> {
-        if page_id == 0 || !self.insert_inner(page_id) {
-            return Err(malformed_btree_topology(self.structure, page_id));
-        }
-        Ok(())
-    }
-
-    fn insert_inner(&mut self, page_id: u64) -> bool {
-        if let Some(overflow) = &mut self.overflow {
-            return overflow.insert(page_id);
-        }
-        if self.inline[..self.len].contains(&page_id) {
-            return false;
-        }
-        if self.len < INLINE_SEEN_PAGE_IDS {
-            self.inline[self.len] = page_id;
-            self.len += 1;
-            return true;
-        }
-        let mut overflow = BTreeSet::new();
-        overflow.extend(self.inline);
-        let inserted = overflow.insert(page_id);
-        self.overflow = Some(overflow);
-        inserted
     }
 }
 
@@ -172,76 +105,12 @@ pub struct BTree<V: Vfs> {
     /// [`Self::put_at_path`]. Invalidated by any split, any regular `put`,
     /// any `delete`, and when the txn opens.
     pub(super) append_cached_path: Option<Vec<u64>>,
+    /// Commit a snapshot read is pinned at. Every page read checks its birth
+    /// against it. `None` for a writer, which reads every birth.
+    pub(super) birth_bound: Option<u64>,
 }
 
 impl<V: Vfs> BTree<V> {
-    /// Open a tree that allocates only by bumping its own cursor and may
-    /// recycle anything it frees. For a tree in a write session — one sharing
-    /// the `Db`'s free-page cache, and holding back pages a reader snapshot or
-    /// the last durable header may still name — use [`Self::open_session`].
-    pub fn open(
-        pager: Arc<Pager<V>>,
-        realm_id: RealmId,
-        root_page_id: u64,
-        next_page_id: u64,
-        page_size: usize,
-    ) -> Self {
-        Self::new(pager, realm_id, root_page_id, next_page_id, page_size, None)
-    }
-
-    /// Open a tree belonging to `source`'s write session.
-    ///
-    /// The source is supplied here and nowhere else. [`Self::free_page`]
-    /// decides reuse eligibility at the moment of the free, so a threshold or a
-    /// consumed-page sink that could arrive later would leave pages classified
-    /// against state that has since changed; taking it at construction is what
-    /// rules that out rather than asking callers to sequence their calls
-    /// correctly.
-    pub fn open_session(
-        pager: Arc<Pager<V>>,
-        realm_id: RealmId,
-        root_page_id: u64,
-        next_page_id: u64,
-        page_size: usize,
-        source: PageSource,
-    ) -> Self {
-        Self::new(
-            pager,
-            realm_id,
-            root_page_id,
-            next_page_id,
-            page_size,
-            Some(source),
-        )
-    }
-
-    fn new(
-        pager: Arc<Pager<V>>,
-        realm_id: RealmId,
-        root_page_id: u64,
-        next_page_id: u64,
-        page_size: usize,
-        page_source: Option<PageSource>,
-    ) -> Self {
-        let next = next_page_id.max(4);
-        Self {
-            pager,
-            realm_id,
-            root_page_id,
-            next_page_id: next,
-            freed: Vec::new(),
-            freed_reusable: Vec::new(),
-            page_size,
-            page_source,
-            dirty_leaves: FxHashMap::default(),
-            scheduled_frees: Vec::new(),
-            dirty_parent_paths: FxHashMap::default(),
-            fresh_leaves: FxHashMap::default(),
-            append_last_key: None,
-            append_cached_path: None,
-        }
-    }
-
     #[must_use]
     pub fn root_page_id(&self) -> u64 {
         self.root_page_id
@@ -360,7 +229,10 @@ impl<V: Vfs> BTree<V> {
     /// and decoded kind so the caller can build the matching accessor on borrowed
     /// bytes without a second cache lookup.
     pub(crate) async fn read_node_guard(&self, page_id: u64) -> Result<(PageGuard, NodeKind)> {
-        let (guard, authenticated_kind) = self.pager.read_main_node(page_id, self.realm_id).await?;
+        let (guard, authenticated_kind) = self
+            .pager
+            .read_main_node_at(page_id, self.realm_id, self.birth_bound)
+            .await?;
         let decoded_kind = read_header(guard.body_ref())?.kind;
         let expected_kind = match authenticated_kind {
             PageKind::BTreeLeaf => NodeKind::Leaf,
@@ -397,7 +269,12 @@ impl<V: Vfs> BTree<V> {
         }
         let guard = self
             .pager
-            .read_main_page(page_id, self.realm_id, PageKind::BTreeLeaf)
+            .read_main_page_at(
+                page_id,
+                self.realm_id,
+                PageKind::BTreeLeaf,
+                self.birth_bound,
+            )
             .await?;
         let body = guard.body();
         Leaf::decode(&body)
@@ -409,7 +286,12 @@ impl<V: Vfs> BTree<V> {
     pub(super) async fn decode_leaf_from_pager(&self, page_id: u64) -> Result<Leaf> {
         let guard = self
             .pager
-            .read_main_page(page_id, self.realm_id, PageKind::BTreeLeaf)
+            .read_main_page_at(
+                page_id,
+                self.realm_id,
+                PageKind::BTreeLeaf,
+                self.birth_bound,
+            )
             .await?;
         Leaf::decode(guard.body_ref())
     }
@@ -417,7 +299,12 @@ impl<V: Vfs> BTree<V> {
     pub(super) async fn read_internal(&self, page_id: u64) -> Result<Internal> {
         let guard = self
             .pager
-            .read_main_page(page_id, self.realm_id, PageKind::BTreeInternal)
+            .read_main_page_at(
+                page_id,
+                self.realm_id,
+                PageKind::BTreeInternal,
+                self.birth_bound,
+            )
             .await?;
         let body = guard.body();
         Internal::decode(&body)
@@ -446,7 +333,12 @@ impl<V: Vfs> BTree<V> {
     ) -> Result<()> {
         let guard = self
             .pager
-            .read_main_page(old_page_id, self.realm_id, PageKind::BTreeInternal)
+            .read_main_page_at(
+                old_page_id,
+                self.realm_id,
+                PageKind::BTreeInternal,
+                self.birth_bound,
+            )
             .await?;
         let mut body = guard.body_ref().to_vec();
         {

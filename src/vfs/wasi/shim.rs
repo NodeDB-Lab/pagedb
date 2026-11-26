@@ -1,5 +1,7 @@
 //! Placeholder compiled on every target except `target_os = "wasi"`.
 
+use std::future::{Future, ready};
+
 use crate::Result;
 use crate::errors::PagedbError;
 use crate::vfs::traits::{Vfs, VfsFile};
@@ -22,67 +24,84 @@ pub struct WasiFileShim;
 
 // The non-WASI shim preserves the async VFS surface while refusing every
 // operation immediately.
-#[allow(clippy::unused_async_trait_impl)]
 impl VfsFile for WasiFileShim {
-    async fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize> {
-        Err(PagedbError::Unsupported)
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> impl Future<Output = Result<usize>> + Send {
+        unsupported()
     }
-    async fn read_at_vectored(&self, _reqs: &mut [ReadReq<'_>]) -> Result<()> {
-        Err(PagedbError::Unsupported)
+    fn read_at_vectored(
+        &self,
+        _reqs: &mut [ReadReq<'_>],
+    ) -> impl Future<Output = Result<()>> + Send {
+        unsupported()
     }
-    async fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> Result<usize> {
-        Err(PagedbError::Unsupported)
+    fn write_at(
+        &mut self,
+        _offset: u64,
+        _buf: &[u8],
+    ) -> impl Future<Output = Result<usize>> + Send {
+        unsupported()
     }
-    async fn write_at_vectored(&mut self, _reqs: &[WriteReq<'_>]) -> Result<()> {
-        Err(PagedbError::Unsupported)
+    fn write_at_vectored(
+        &mut self,
+        _reqs: &[WriteReq<'_>],
+    ) -> impl Future<Output = Result<()>> + Send {
+        unsupported()
     }
-    async fn sync(&mut self) -> Result<()> {
-        Err(PagedbError::Unsupported)
+    fn sync(&mut self) -> impl Future<Output = Result<()>> + Send {
+        unsupported()
     }
-    async fn truncate(&mut self, _len: u64) -> Result<()> {
-        Err(PagedbError::Unsupported)
+    fn truncate(&mut self, _len: u64) -> impl Future<Output = Result<()>> + Send {
+        unsupported()
     }
-    async fn len(&self) -> Result<u64> {
-        Err(PagedbError::Unsupported)
+    fn len(&self) -> impl Future<Output = Result<u64>> + Send {
+        unsupported()
     }
-    async fn is_empty(&self) -> Result<bool> {
-        Err(PagedbError::Unsupported)
+    fn is_empty(&self) -> impl Future<Output = Result<bool>> + Send {
+        unsupported()
     }
     fn supports_direct_io(&self) -> bool {
         false
     }
 }
 
+/// A ready future that refuses the operation.
+fn unsupported<T: Send>() -> std::future::Ready<Result<T>> {
+    ready(Err(PagedbError::Unsupported))
+}
+
 /// Unreachable lock handle for the non-WASI shim.
 pub struct WasiLockHandleShim(());
 
-#[allow(clippy::unused_async_trait_impl)]
 impl Vfs for WasiVfs {
     type File = WasiFileShim;
     type LockHandle = WasiLockHandleShim;
 
-    async fn open(&self, _path: &str, _mode: OpenMode) -> Result<Self::File> {
-        Err(PagedbError::Unsupported)
+    fn open(
+        &self,
+        _path: &str,
+        _mode: OpenMode,
+    ) -> impl Future<Output = Result<Self::File>> + Send {
+        unsupported()
     }
-    async fn remove(&self, _path: &str) -> Result<()> {
-        Err(PagedbError::Unsupported)
+    fn remove(&self, _path: &str) -> impl Future<Output = Result<()>> + Send {
+        unsupported()
     }
-    async fn rename(&self, _from: &str, _to: &str) -> Result<()> {
-        Err(PagedbError::Unsupported)
+    fn rename(&self, _from: &str, _to: &str) -> impl Future<Output = Result<()>> + Send {
+        unsupported()
     }
-    async fn list_dir(&self, _path: &str) -> Result<Vec<String>> {
-        Err(PagedbError::Unsupported)
+    fn list_dir(&self, _path: &str) -> impl Future<Output = Result<Vec<String>>> + Send {
+        unsupported()
     }
-    async fn mkdir_all(&self, _path: &str) -> Result<()> {
-        Err(PagedbError::Unsupported)
+    fn mkdir_all(&self, _path: &str) -> impl Future<Output = Result<()>> + Send {
+        unsupported()
     }
-    async fn sync_dir(&self, _path: &str) -> Result<()> {
-        Err(PagedbError::Unsupported)
+    fn sync_dir(&self, _path: &str) -> impl Future<Output = Result<()>> + Send {
+        unsupported()
     }
-    async fn lock_exclusive(&self, _path: &str) -> Result<Self::LockHandle> {
-        Err(PagedbError::Unsupported)
+    fn lock_exclusive(&self, _path: &str) -> impl Future<Output = Result<Self::LockHandle>> + Send {
+        unsupported()
     }
-    async fn lock_shared(&self, _path: &str) -> Result<Self::LockHandle> {
-        Err(PagedbError::Unsupported)
+    fn lock_shared(&self, _path: &str) -> impl Future<Output = Result<Self::LockHandle>> + Send {
+        unsupported()
     }
 }

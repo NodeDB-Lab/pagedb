@@ -359,7 +359,6 @@ impl<F> GatedFile<F> {
     }
 }
 
-#[allow(clippy::unused_async_trait_impl)]
 impl<I: Vfs> Vfs for Gated<I>
 where
     I::File: Sync,
@@ -464,7 +463,6 @@ where
     }
 }
 
-#[allow(clippy::unused_async_trait_impl)]
 impl<F: VfsFile + Sync> VfsFile for GatedFile<F> {
     async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let fault = take_gate(&self.armed, |trigger| {

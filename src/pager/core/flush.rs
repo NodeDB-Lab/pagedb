@@ -156,11 +156,11 @@ impl<V: Vfs> Pager<V> {
             FlushDest::Live | FlushDest::Path(_) => self.active_epoch.load(AtomOrd::SeqCst),
         };
 
-        // Serial gather: snapshot each dirty page's plaintext + kind under the
-        // cache lock. Cheap memcpy; no AEAD work happens here. The gathered
+        // Serial gather: snapshot each dirty page's plaintext, kind, and birth
+        // under the cache lock. Cheap memcpy; no AEAD work happens here. The gathered
         // `Arc<Page>` is retained per pid so the dirty-clear below can detect
         // pages replaced by a concurrent writer during the (slow) seal+write.
-        let mut prepared: Vec<(u64, PageKind, Vec<u8>)> = Vec::with_capacity(dirty_ids.len());
+        let mut prepared: Vec<(u64, PageKind, u64, Vec<u8>)> = Vec::with_capacity(dirty_ids.len());
         let mut gathered: Vec<(u64, Arc<Page>)> = Vec::with_capacity(dirty_ids.len());
         for pid in &dirty_ids {
             let page = self
@@ -183,13 +183,13 @@ impl<V: Vfs> Pager<V> {
             let plain = body(&page.bytes);
             wire[HEADER_LEN..HEADER_LEN + plain.len()].copy_from_slice(plain);
             tracing::trace!(page_id = *pid, ?kind, ?file, "flush: writing page");
-            prepared.push((*pid, kind, wire));
+            prepared.push((*pid, kind, page.birth, wire));
         }
 
         // Validate every physical offset before consuming any nonce.
         let offsets: Vec<u64> = prepared
             .iter()
-            .map(|(pid, _, _)| {
+            .map(|(pid, _, _, _)| {
                 pid.checked_mul(page_size_u64)
                     .ok_or_else(|| PagedbError::arithmetic_overflow("page write offset"))
             })
@@ -270,12 +270,12 @@ impl<V: Vfs> Pager<V> {
         };
 
         // Parallel AEAD seal across all dirty pages. Each (`wire`, `nonce`,
-        // `kind`, `page_id`) tuple is independent — no shared mutable state.
+        // `kind`, `birth`, `page_id`) tuple is independent — no shared mutable state.
         // The cipher and `flush_epoch` are shared by reference.
         prepared
             .par_iter_mut()
             .zip(nonces.par_iter())
-            .try_for_each(|((pid, kind, wire), nonce)| -> Result<()> {
+            .try_for_each(|((pid, kind, birth, wire), nonce)| -> Result<()> {
                 let aad = Aad::from_fields(AadFields {
                     cipher_id: cipher_id.as_byte(),
                     page_kind: kind.as_byte(),
@@ -283,13 +283,14 @@ impl<V: Vfs> Pager<V> {
                     page_id: *pid,
                     realm_id,
                     segment_id,
+                    birth: *birth,
                 });
                 seal_data_page(wire, *kind, 0, flush_epoch, nonce, &aad, cipher)
             })?;
 
         // Issue physical-id-order vectored writes.
         let mut reqs: Vec<WriteReq<'_>> = Vec::with_capacity(prepared.len());
-        for ((_, _kind, wire), offset) in prepared.iter().zip(offsets) {
+        for ((_, _kind, _birth, wire), offset) in prepared.iter().zip(offsets) {
             reqs.push(WriteReq { offset, buf: wire });
         }
         let alternate_path = match dest {

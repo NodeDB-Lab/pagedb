@@ -63,7 +63,7 @@ impl<V: Vfs + Clone> Db<V> {
     ) -> Result<ScratchImage> {
         let mut main_done = intent.clone();
         main_done.stage = RekeyStage::MainDone;
-        let mut catalog = BTree::open(
+        let mut catalog = BTree::open_rewrite(
             self.pager.clone(),
             self.realm_id,
             state.catalog_root_page_id,

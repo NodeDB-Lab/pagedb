@@ -39,5 +39,6 @@ pub(super) fn footer_aad(fields: &SegmentFooterFields) -> Aad {
         page_id: 0,
         realm_id: fields.realm_id,
         segment_id: fields.segment_id,
+        birth: crate::crypto::aad::NO_BIRTH,
     })
 }

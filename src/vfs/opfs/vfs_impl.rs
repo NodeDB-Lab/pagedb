@@ -7,6 +7,7 @@
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
+use std::future::{Future, ready};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -321,37 +322,36 @@ impl Vfs for OpfsVfs {
         }
     }
 
-    async fn sync_dir(&self, _path: &str) -> Result<()> {
+    fn sync_dir(&self, _path: &str) -> impl Future<Output = Result<()>> + Send {
         // OPFS has no directory sync primitive; durability is implicit after flush.
-        Ok(())
+        ready(Ok(()))
     }
 
-    async fn lock_exclusive(&self, path: &str) -> Result<Self::LockHandle> {
-        let resolved = self.resolve(path);
-        let acquired = self
-            .0
-            .locks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .try_exclusive(&resolved);
-        if acquired {
-            Ok(OpfsLockHandle {
-                path: resolved,
-                locks: Arc::clone(&self.0.locks),
-            })
-        } else {
-            Err(PagedbError::AlreadyLocked)
-        }
+    fn lock_exclusive(&self, path: &str) -> impl Future<Output = Result<Self::LockHandle>> + Send {
+        ready(self.lock_now(path, true))
     }
 
-    async fn lock_shared(&self, path: &str) -> Result<Self::LockHandle> {
+    fn lock_shared(&self, path: &str) -> impl Future<Output = Result<Self::LockHandle>> + Send {
+        ready(self.lock_now(path, false))
+    }
+}
+
+impl OpfsVfs {
+    /// Take `path`'s lock in this process's lock map, exclusive or shared.
+    fn lock_now(&self, path: &str, exclusive: bool) -> Result<OpfsLockHandle> {
         let resolved = self.resolve(path);
-        let acquired = self
-            .0
-            .locks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .try_shared(&resolved);
+        let acquired = {
+            let mut locks = self
+                .0
+                .locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if exclusive {
+                locks.try_exclusive(&resolved)
+            } else {
+                locks.try_shared(&resolved)
+            }
+        };
         if acquired {
             Ok(OpfsLockHandle {
                 path: resolved,
@@ -362,3 +362,9 @@ impl Vfs for OpfsVfs {
         }
     }
 }
+
+/// Embedded source of the pure-JS OPFS Web Worker.
+///
+/// Embedders can write this to a `Blob` URL or serve it statically and pass
+/// the resulting URL to [`OpfsVfs::new`].
+pub const OPFS_WORKER_JS: &str = include_str!("opfs_worker.js");

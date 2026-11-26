@@ -239,7 +239,7 @@ mod tests {
     use super::*;
     use crate::errors::CorruptionDetail;
 
-    const CAP: usize = 4056;
+    const CAP: usize = 4096 - ENVELOPE_OVERHEAD;
 
     fn assert_malformed(body: &[u8], label: &str) {
         assert!(

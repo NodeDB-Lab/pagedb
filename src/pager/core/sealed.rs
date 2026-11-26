@@ -15,7 +15,7 @@ use crate::crypto::aad::{AadFields, MAIN_DB_SEGMENT_ID};
 use crate::errors::{CorruptionDetail, PagedbError};
 use crate::pager::cache::FileKey;
 use crate::pager::format::data_page::{
-    SealStamp, extract_page_header_ids, open_data_page, read_seal_stamp,
+    SealStamp, extract_page_birth, extract_page_header_ids, open_data_page, read_seal_stamp,
 };
 use crate::pager::format::page_kind::PageKind;
 use crate::pager::page_space::page_offset;
@@ -88,6 +88,7 @@ impl<V: Vfs> Pager<V> {
             page_id,
             realm_id,
             segment_id: MAIN_DB_SEGMENT_ID,
+            birth: extract_page_birth(&page)?,
         });
         let opened = {
             let mk = self.mk_for(mk_epoch, cipher_id)?;

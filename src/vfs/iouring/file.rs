@@ -157,10 +157,7 @@ impl VfsFile for IouringFile {
                 .build()
                 .user_data(0);
             let (results, scratch) = IouringFile::run_cycle(&ring, &[entry], scratch)?;
-            let n = single_result(&results)?;
-            // `single_result` rejects a negative CQE, so this is non-negative.
-            #[allow(clippy::cast_sign_loss)]
-            let read = checked_read_count(n as usize, len)?;
+            let read = checked_read_count(single_result(&results)?, len)?;
             Ok((scratch, read))
         })
         .await?;
@@ -201,12 +198,7 @@ impl VfsFile for IouringFile {
 
             let mut out: Vec<(Vec<u8>, usize)> = Vec::with_capacity(plan.len());
             for ((_, len), (scratch, res)) in plan.iter().zip(buffers.into_iter().zip(results)) {
-                if res < 0 {
-                    return Err(PagedbError::Io(std::io::Error::from_raw_os_error(-res)));
-                }
-                // res >= 0 guaranteed above.
-                #[allow(clippy::cast_sign_loss)]
-                let nread = checked_read_count(res as usize, *len)?;
+                let nread = checked_read_count(cqe_count(res)?, *len)?;
                 out.push((scratch, nread));
             }
             Ok(out)
@@ -246,11 +238,8 @@ impl VfsFile for IouringFile {
                 .build()
                 .user_data(0);
             let (results, data) = IouringFile::run_cycle(&ring, &[entry], data)?;
-            let n = single_result(&results)?;
+            let written = single_result(&results)?;
             drop(data);
-            // `single_result` rejects a negative CQE, so this is non-negative.
-            #[allow(clippy::cast_sign_loss)]
-            let written = n as usize;
             Ok(written)
         })
         .await
@@ -407,12 +396,15 @@ impl VfsFile for IouringFile {
 }
 
 /// Unwrap a one-entry cycle's result, turning a negative CQE into its errno.
-fn single_result(results: &[i32]) -> Result<i32> {
+fn single_result(results: &[i32]) -> Result<usize> {
     let result = *results
         .first()
         .ok_or_else(|| PagedbError::Io(std::io::Error::other("io_uring: no CQE for entry")))?;
-    if result < 0 {
-        return Err(PagedbError::Io(std::io::Error::from_raw_os_error(-result)));
-    }
-    Ok(result)
+    cqe_count(result)
+}
+
+/// Convert a CQE result to a byte count, turning a negative value into its errno.
+fn cqe_count(result: i32) -> Result<usize> {
+    usize::try_from(result)
+        .map_err(|_| PagedbError::Io(std::io::Error::from_raw_os_error(result.saturating_neg())))
 }

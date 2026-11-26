@@ -6,6 +6,7 @@ use std::sync::{Arc, Weak};
 
 use tokio::sync::Mutex as AsyncMutex;
 
+use super::birth::NO_SCOPE;
 use super::config::PagerConfig;
 use super::inner::PagerInner;
 use crate::Result;
@@ -36,6 +37,10 @@ pub struct Pager<V: Vfs> {
     /// atomic to pick the DEK.
     pub(super) active_epoch: AtomicU64,
     pub(super) read_only: AtomicBool,
+    /// Latest published commit. A write outside a birth scope records it.
+    pub(super) published_birth: AtomicU64,
+    /// Birth of the open write scope, or `birth::NO_SCOPE`.
+    pub(super) scoped_birth: AtomicU64,
     pub(super) files: AsyncMutex<BTreeMap<FileKey, Arc<AsyncMutex<V::File>>>>,
     /// Counts how many times the cached file handles were invalidated. Bumped
     /// under the `files` lock. A handle or a main page fetched under an older
@@ -112,6 +117,8 @@ impl<V: Vfs + Clone> Pager<V> {
             inner,
             active_epoch: AtomicU64::new(self.active_epoch.load(AtomOrd::SeqCst)),
             read_only: AtomicBool::new(true),
+            published_birth: AtomicU64::new(self.published_birth.load(AtomOrd::SeqCst)),
+            scoped_birth: AtomicU64::new(NO_SCOPE),
             keyring: self.keyring.duplicate(),
             observer_retry_count: self.observer_retry_count,
             #[cfg(test)]
@@ -214,6 +221,8 @@ impl<V: Vfs> Pager<V> {
             inner,
             active_epoch: AtomicU64::new(initial_epoch),
             read_only: AtomicBool::new(false),
+            published_birth: AtomicU64::new(0),
+            scoped_birth: AtomicU64::new(NO_SCOPE),
             keyring: EpochKeyring::new(initial_epoch, cfg.cipher_id, mk),
             observer_retry_count,
             #[cfg(test)]

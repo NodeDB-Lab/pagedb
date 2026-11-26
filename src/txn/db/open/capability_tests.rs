@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::pager::format::structural_header::{decode_main_db_header, encode_main_db_header};
+use crate::pager::header::read_header_slot;
 use crate::vfs::VfsFile;
 use crate::vfs::memory::{MemFile, MemVfs};
 use crate::vfs::types::{OpenMode, ReadReq, WriteReq};

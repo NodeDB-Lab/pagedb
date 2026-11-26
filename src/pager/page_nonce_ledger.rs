@@ -1,7 +1,8 @@
 //! Test support: the nonce and body of every sealed page a test has seen.
 //!
 //! The ledger reads raw file bytes. Bytes 12..24 of a page envelope hold its
-//! nonce, and the body follows them. Nothing here goes through a seal helper.
+//! nonce. The birth, body, and tag follow them, and the ledger keeps all three.
+//! Nothing here goes through a seal helper.
 
 use std::collections::{BTreeMap, BTreeSet};
 

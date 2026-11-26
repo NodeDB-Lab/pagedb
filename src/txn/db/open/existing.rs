@@ -10,8 +10,6 @@ use crate::crypto::{CipherId, SecretKey};
 use crate::errors::PagedbError;
 use crate::options::OpenOptions;
 use crate::pager::anchor::HeaderCursor;
-use crate::pager::header::{ActiveSlot, authenticate_slot_with_kek, read_header_slot};
-use crate::pager::structural_header::MainDbHeaderFields;
 use crate::pager::{Pager, PagerConfig};
 use crate::vfs::Vfs;
 use crate::{RealmId, Result};
@@ -19,13 +17,9 @@ use crate::{RealmId, Result};
 use super::super::super::mode::DbMode;
 use super::super::super::policy::ReaderStallPolicy;
 use super::super::core::{Db, ReaderSnapshot, WriterState};
-use super::header_probe::{check_format_version, check_page_size, unverifiable_header_cause};
+use super::super::reader_table::{ReaderPin, ReaderTableRole};
+use super::header_select::{admit_header, select_header};
 use super::recovery::recover_open_state;
-
-/// One A/B slot's decoded fields and any authenticated capability refusal.
-/// A failed MAC and a verified header from a newer build are different answers;
-/// one `Option` cannot preserve both.
-type SlotDecode = (Option<(MainDbHeaderFields, bool)>, Option<PagedbError>);
 
 #[cfg(test)]
 #[path = "capability_tests.rs"]
@@ -127,87 +121,29 @@ impl<V: Vfs + Clone> Db<V> {
         let file_mode = capabilities.main_db_open_mode();
         let read_only = capabilities.read_only_file_access();
         let mut f = vfs.open(&main_db_path, file_mode).await?;
-        let mut buf_a = vec![0u8; page_size];
-        let mut buf_b = vec![0u8; page_size];
-        read_header_slot(&mut f, 0, &mut buf_a).await?;
-        let page_size_u64 = u64::try_from(page_size)
-            .map_err(|_| PagedbError::Io(std::io::Error::other("page_size > u64")))?;
-        read_header_slot(&mut f, page_size_u64, &mut buf_b).await?;
-        drop(f);
+        let (mut fields, mut active_slot, mut header_uses_primary) =
+            select_header(&mut f, &kek, counterpart_kek.as_ref(), page_size).await?;
+        admit_header(&fields, realm, capabilities)?;
 
-        // Before deriving anything, settle the questions a MAC can only answer
-        // as "unverifiable" — and that a caller would then reasonably read as
-        // "my data is gone".
-        //
-        // Both are decided from cleartext framing that no key protects. Page
-        // size goes first because a wrong one makes every later check
-        // meaningless: the slot boundaries, the MAC extent, and slot B's offset
-        // are all derived from it.
-        check_page_size(&buf_a, &buf_b, page_size)?;
-        check_format_version(&buf_a, &buf_b)?;
-
-        let try_decode = |buf: &[u8]| -> SlotDecode {
-            for (candidate, primary) in [(Some(&kek), true), (counterpart_kek.as_ref(), false)] {
-                let Some(candidate) = candidate else {
-                    continue;
-                };
-                match authenticate_slot_with_kek(buf, candidate, page_size) {
-                    Ok(Some((fields, _))) => return (Some((fields, primary)), None),
-                    Ok(None) => {}
-                    // This key authenticated the slot, so trying a counterpart
-                    // cannot make its advertised capability disappear.
-                    Err(error) => return (None, Some(error)),
-                }
-            }
-            (None, None)
+        // An observer shares the store with a writer, so it pins its commit in
+        // the reader table. It claims a slot only after every refusal above,
+        // so a refused open writes nothing. The slot reads as pending until
+        // the header read below has chosen the commit. A writer reuses no free
+        // page while a slot is pending.
+        let reader_pin = if capabilities.pins_in_reader_table() {
+            let pin = ReaderPin::claim(&vfs).await?;
+            (fields, active_slot, header_uses_primary) =
+                select_header(&mut f, &kek, counterpart_kek.as_ref(), page_size).await?;
+            admit_header(&fields, realm, capabilities)?;
+            pin.publish(fields.commit_id).await?;
+            Some(pin)
+        } else {
+            None
         };
-
-        let (a, a_capability) = try_decode(&buf_a);
-        let (b, b_capability) = try_decode(&buf_b);
-        // An authenticated capability is not a torn write. Its meaning may
-        // affect the whole store, so even a newer understood alternate cannot
-        // establish that falling back is safe. Refuse before recovery or writes.
-        if let Some(error) = a_capability.or(b_capability) {
-            return Err(error);
-        }
-        let (fields, active_slot, header_uses_primary) = match (a, b) {
-            (Some(a), Some(b)) => {
-                if a.0.seq >= b.0.seq {
-                    (a.0, ActiveSlot::A, a.1)
-                } else {
-                    (b.0, ActiveSlot::B, b.1)
-                }
-            }
-            (Some(a), None) => (a.0, ActiveSlot::A, a.1),
-            (None, Some(b)) => (b.0, ActiveSlot::B, b.1),
-            (None, None) => {
-                // Neither slot verified. Whether that means "wrong key" or
-                // "damaged store" is not decidable from the MAC — but it is
-                // decidable from the framing around it, and the two demand
-                // opposite reactions from the operator.
-                return Err(unverifiable_header_cause(&buf_a, &buf_b, page_size));
-            }
-        };
-
-        // The realm is authenticated: it lives inside the slot the HK-MAC just
-        // covered, so a mismatch here is the caller's parameter and never a
-        // forged header.
-        if fields.realm_id != realm {
-            return Err(PagedbError::RealmMismatch {
-                stored: fields.realm_id,
-                supplied: realm,
-            });
-        }
-
-        // A restored directory shares its source's DEK and nonce space. A
-        // Standalone writer on it repeats the source's nonces. Only
-        // `rekey_into_writer`, which gives the directory a fresh identity,
-        // clears the restore mode.
-        if capabilities.rejects_unpromoted_restore()
-            && fields.restore_mode != super::super::restore_mode::STANDALONE
-        {
-            return Err(PagedbError::RestoredNotPromoted);
-        }
+        // An observer keeps this handle as its pager's main handle. Its pages
+        // then come from the file its header came from, even after a writer
+        // renames another image over `main.db`.
+        let header_file = capabilities.pins_in_reader_table().then_some(f);
 
         let cipher_id = CipherId::from_byte(fields.cipher_id)?;
         let mk_epoch = fields.mk_epoch;
@@ -266,6 +202,10 @@ impl<V: Vfs + Clone> Db<V> {
             u64::from_le_bytes(bytes)
         };
         let latest_commit = fields.commit_id.0;
+        pager.note_published_commit(latest_commit);
+        if let Some(file) = header_file {
+            pager.adopt_main_handle(file).await;
+        }
         let writer = WriterState {
             root_page_id: fields.active_root_page_id,
             next_page_id: fields.next_page_id,
@@ -301,7 +241,7 @@ impl<V: Vfs + Clone> Db<V> {
             },
         );
 
-        let db = Self {
+        let mut db = Self {
             pager: Arc::new(pager),
             realm_id: realm,
             page_size,
@@ -313,6 +253,7 @@ impl<V: Vfs + Clone> Db<V> {
             apply_gate: AsyncMutex::new(()),
             visibility_gate: tokio::sync::RwLock::new(()),
             tracked_readers: parking_lot::Mutex::new(Vec::new()),
+            readers_drained: tokio::sync::Notify::new(),
             reader_seq: AtomicU64::new(0),
             stall_policy: parking_lot::Mutex::new(ReaderStallPolicy::default()),
             cipher_id,
@@ -361,6 +302,8 @@ impl<V: Vfs + Clone> Db<V> {
             poisoned_commit: parking_lot::Mutex::new(None),
             free_page_cache: Arc::new(parking_lot::Mutex::new(Vec::new())),
             free_page_consumed: crate::btree::ConsumedPages::new(),
+            // Set below, once the handle exists.
+            reader_table: ReaderTableRole::Detached,
             #[cfg(test)]
             visibility_test_hook: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -369,6 +312,13 @@ impl<V: Vfs + Clone> Db<V> {
             rekey_test_fault: parking_lot::Mutex::new(None),
         };
 
+        // A writer joins the reader table before recovery, which can wipe a
+        // replaced image an observer still reads.
+        if let Some(pin) = reader_pin {
+            db.reader_table = ReaderTableRole::Observer(pin);
+        } else if capabilities.scans_reader_table() {
+            db.join_reader_table_as_writer().await?;
+        }
         recover_open_state(&db, &kek, counterpart_kek.as_ref(), &fields).await?;
         Ok(db)
     }
@@ -378,6 +328,7 @@ impl<V: Vfs + Clone> Db<V> {
 mod tests {
     use super::*;
     use crate::pager::format::structural_header::{MAC_LEN, mac_hk};
+    use crate::pager::header::read_header_slot;
     use crate::vfs::VfsFile;
     use crate::vfs::memory::MemVfs;
     use crate::vfs::types::OpenMode;

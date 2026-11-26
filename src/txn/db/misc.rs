@@ -32,6 +32,12 @@ impl<V: Vfs + Clone> Db<V> {
         self.mode
     }
 
+    /// Whether `vfs` holds a database. The probe reads only: it creates no
+    /// file, lock, or directory.
+    pub async fn exists(vfs: &V) -> Result<bool> {
+        super::open::main_db_exists(vfs).await
+    }
+
     /// Returns `true` iff this handle is a full writer (Standalone mode).
     ///
     /// Resolved against the same capability matrix the gates enforce, so this
@@ -187,12 +193,13 @@ impl<V: Vfs + Clone> Db<V> {
         let (segments_live, segments_total_bytes) = if catalog_root == 0 {
             (0u32, 0u64)
         } else {
-            let tree = BTree::open(
+            let tree = BTree::open_snapshot(
                 self.pager.clone(),
                 self.realm_id,
                 catalog_root,
                 catalog_next,
                 self.page_size,
+                crate::CommitId(latest_commit_id),
             );
 
             // Streamed in bounded batches: how many segments a realm has linked

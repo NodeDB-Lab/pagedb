@@ -33,6 +33,10 @@ pub struct Page {
     /// pages, which the Pager read path must reject rather than treat as a
     /// cache hit.
     pub realm_id_bytes: Option<[u8; 16]>,
+    /// Commit that wrote this page: the envelope's `birth` on a page read from
+    /// disk, the pager's write birth on a page written in memory. A flush seals
+    /// this value, so a page marked dirty again keeps the birth it had.
+    pub birth: u64,
     /// Set once a structural extent check has proven this buffer's slot
     /// directory and records lie in bounds.
     ///
@@ -55,17 +59,24 @@ impl Page {
             bytes: Bytes::from(bytes),
             kind_byte: 0,
             realm_id_bytes: None,
+            birth: 0,
             extents_validated: AtomicBool::new(false),
         }
     }
 
     /// `bytes` is moved into a [`Bytes`], not copied.
     #[must_use]
-    pub fn new_with_meta(bytes: Vec<u8>, kind_byte: u8, realm_id_bytes: [u8; 16]) -> Self {
+    pub fn new_with_meta(
+        bytes: Vec<u8>,
+        kind_byte: u8,
+        realm_id_bytes: [u8; 16],
+        birth: u64,
+    ) -> Self {
         Self {
             bytes: Bytes::from(bytes),
             kind_byte,
             realm_id_bytes: Some(realm_id_bytes),
+            birth,
             extents_validated: AtomicBool::new(false),
         }
     }

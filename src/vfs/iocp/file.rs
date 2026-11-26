@@ -140,11 +140,9 @@ impl IocpFile {
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
         // Writing union fields doesn't require unsafe — we never read the
         // union back in a way that depends on the active variant.
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            overlapped.Anonymous.Anonymous.Offset = offset as u32;
-            overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-        }
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = offset.to_le_bytes();
+        overlapped.Anonymous.Anonymous.Offset = u32::from_le_bytes([b0, b1, b2, b3]);
+        overlapped.Anonymous.Anonymous.OffsetHigh = u32::from_le_bytes([b4, b5, b6, b7]);
 
         let rc = op(&mut overlapped);
         let err_code = if rc == 0 {

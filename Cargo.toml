@@ -11,7 +11,6 @@ rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Encrypted, portable, embedded page store with B+ tree and segment-file surfaces."
 repository = "https://github.com/nodedb-lab/pagedb"
-homepage = "https://github.com/nodedb-lab/pagedb"
 documentation = "https://docs.rs/pagedb"
 readme = "README.md"
 keywords = ["database", "encryption", "storage", "btree", "embedded"]
@@ -116,6 +115,8 @@ io-uring = "0.7"
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 web-time = "1.1"
+# `setTimeout` for timed waits. No Tokio time driver runs on this target.
+gloo-timers = "0.3"
 
 [features]
 default = ["diagnostics"]

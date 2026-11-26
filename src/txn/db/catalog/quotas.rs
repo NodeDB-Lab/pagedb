@@ -35,7 +35,7 @@ impl<V: Vfs + Clone> Db<V> {
         // A drop or error before the header write leaves nothing staged in the
         // cache. A drop or error from the header write on poisons the handle.
         let unpublished = self.discard_unpublished_pages_on_drop();
-        let mut cat_tree = BTree::open(
+        let mut cat_tree = BTree::open_rewrite(
             self.pager.clone(),
             self.realm_id,
             state.catalog_root_page_id,
@@ -116,6 +116,7 @@ impl<V: Vfs + Clone> Db<V> {
                 crate::CommitId(state.latest_commit_id),
                 counter_anchor,
                 &[],
+                None,
             )
             .await?;
         publish.disarm();
@@ -132,12 +133,13 @@ impl<V: Vfs + Clone> Db<V> {
         self.ensure_usable()?;
         let (_hold, snapshot) = self.hold_published_snapshot().await?;
         let key = Catalog::quota_key(realm);
-        let cat_tree = BTree::open(
+        let cat_tree = BTree::open_snapshot(
             self.pager.clone(),
             self.realm_id,
             snapshot.catalog_root_page_id,
             snapshot.next_page_id,
             self.page_size,
+            crate::CommitId(snapshot.commit_id),
         );
         match cat_tree.get(&key).await? {
             Some(bytes) => Catalog::decode_realm_quotas(&bytes),

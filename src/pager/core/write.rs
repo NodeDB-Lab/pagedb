@@ -14,7 +14,7 @@ use crate::{RealmId, Result};
 impl<V: Vfs> Pager<V> {
     /// Write (insert into cache as dirty) a main.db page. The copy-on-write caller has
     /// already chosen `page_id`. `body_plain` is the plaintext payload
-    /// (length must equal `page_size - 40`).
+    /// (length must equal `page_size - 48`).
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn write_main_page(
         &self,
@@ -171,7 +171,12 @@ impl<V: Vfs> Pager<V> {
         // filled at flush time when a nonce is consumed.
         let mut buf = vec![0u8; page_size];
         buf[HEADER_LEN..HEADER_LEN + body_plain.len()].copy_from_slice(body_plain);
-        let page = Arc::new(Page::new_with_meta(buf, page_kind.as_byte(), realm_id.0));
+        let page = Arc::new(Page::new_with_meta(
+            buf,
+            page_kind.as_byte(),
+            realm_id.0,
+            self.write_birth(),
+        ));
         let cache_lock = self.inner.cache_for_key(file);
         let mut cache = cache_lock.lock();
         cache.insert((file, page_id), page)?;

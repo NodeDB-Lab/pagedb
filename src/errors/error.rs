@@ -363,6 +363,32 @@ pub enum PagedbError {
         oldest_available: CommitId,
     },
 
+    /// A read pinned at commit `pinned` reached a page that commit `birth`
+    /// wrote, and `birth` is later than `pinned`. The page id held other bytes
+    /// in the pinned snapshot, and a writer has since reused it. The read
+    /// returns this error instead of the newer bytes.
+    ///
+    /// A pin in the store's reader table keeps a writer from reusing such a
+    /// page. This error therefore means the pin was missing or lost: a
+    /// historical read past retention, or a reader whose process lost its
+    /// slot. Reopen the handle, or read a commit the store still retains.
+    #[error(
+        "page {page_id} was written by commit {birth:?}, after the pinned commit {pinned:?}; reopen the handle or read a retained commit"
+    )]
+    PageNewerThanSnapshot {
+        page_id: u64,
+        birth: CommitId,
+        pinned: CommitId,
+    },
+
+    /// Every slot of the store's reader table is held, so an observer open
+    /// cannot record its pin. The table holds `slots` slots. Close an
+    /// observer handle on this store, then retry the open.
+    #[error(
+        "reader table full: all {slots} slots hold a live reader; close an observer handle, then retry"
+    )]
+    ReaderTableFull { slots: u32 },
+
     /// No row or resource matched the given key. Reused across several
     /// lookups: a catalog/segment row absent from its tree, a `main.db`
     /// missing under a mode that requires it to already exist, or a segment

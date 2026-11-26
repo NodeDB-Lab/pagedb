@@ -211,8 +211,8 @@ fn generated_overflow_chains_terminate_or_report_corruption() {
                 // Every one of these walks follows `next` pointers; none may
                 // spin, and none may allocate from `total_len` before a page
                 // has authenticated.
-                let _ = read_root_page(&pager, REALM, FIRST_PAGE).await;
-                let _ = read_chain(&pager, REALM, FIRST_PAGE, total_len).await;
+                let _ = read_root_page(&pager, REALM, FIRST_PAGE, None).await;
+                let _ = read_chain(&pager, REALM, FIRST_PAGE, total_len, None).await;
                 let _ = collect_chain(&pager, REALM, FIRST_PAGE).await;
             });
             Ok(())
@@ -238,7 +238,7 @@ fn absurd_total_len_over_a_valid_chain_is_rejected_not_allocated() {
                     .write_main_page(FIRST_PAGE, REALM, PageKind::OverflowRoot, &body)
                     .await
                     .unwrap();
-                read_chain(&pager, REALM, FIRST_PAGE, total_len).await
+                read_chain(&pager, REALM, FIRST_PAGE, total_len, None).await
             });
             prop_assert!(
                 outcome.is_err(),
@@ -275,8 +275,8 @@ fn wholly_random_overflow_bodies_never_panic() {
                         .await
                         .unwrap();
                 }
-                let _ = read_root_page(&pager, REALM, FIRST_PAGE).await;
-                let _ = read_chain(&pager, REALM, FIRST_PAGE, total_len).await;
+                let _ = read_root_page(&pager, REALM, FIRST_PAGE, None).await;
+                let _ = read_chain(&pager, REALM, FIRST_PAGE, total_len, None).await;
                 let _ = collect_chain(&pager, REALM, FIRST_PAGE).await;
             });
             Ok(())
