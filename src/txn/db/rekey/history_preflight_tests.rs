@@ -8,7 +8,7 @@ use crate::catalog::codec::{RekeyIntent, RekeyStage};
 use crate::errors::CorruptionDetail;
 use crate::txn::db::catalog::history_policy::proves_unreadable_pages;
 use crate::txn::db::core::{RekeyTestFault, decode_commit_meta, encode_commit_meta};
-use crate::txn::db::rekey::main::RekeyCatalogCommit;
+use crate::txn::db::rekey::catalog_commit::RekeyCatalogCommit;
 use crate::vfs::gated::GatedVfs;
 use crate::vfs::memory::MemVfs;
 use crate::vfs::{OpenMode, Vfs, VfsFile};

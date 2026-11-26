@@ -56,6 +56,9 @@ impl super::traits::Vfs for AndroidVfs {
     async fn remove(&self, path: &str) -> crate::Result<()> {
         self.inner.remove(path).await
     }
+    async fn hard_link(&self, from: &str, to: &str) -> crate::Result<()> {
+        self.inner.hard_link(from, to).await
+    }
     async fn rename(&self, from: &str, to: &str) -> crate::Result<()> {
         self.inner.rename(from, to).await
     }

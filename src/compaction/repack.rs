@@ -21,7 +21,7 @@ use crate::pager::anchor::HeaderCursor;
 use crate::pager::header::{ActiveSlot, commit_header};
 use crate::txn::db::{Db, WriterState};
 use crate::vfs::types::OpenMode;
-use crate::vfs::{Vfs, VfsFile};
+use crate::vfs::{Vfs, VfsFile, remove_file_if_present};
 
 use super::helpers::{make_header_fields, stream_dense_tree};
 
@@ -67,8 +67,13 @@ pub(super) async fn atomic_dense_repack<V: Vfs + Clone>(
     visibility: &tokio::sync::RwLockWriteGuard<'_, ()>,
 ) -> Result<RepackOutcome> {
     let scratch = scratch_path(db);
+    let removal = db.pager.file_removal();
     // Remove any leftover scratch from an earlier interrupted compaction.
-    db.vfs.remove(&scratch).await.ok();
+    if let Err(error) = remove_file_if_present(&*db.vfs, &scratch, removal).await {
+        tracing::warn!(%error, "a leftover compaction scratch stayed");
+    }
+    // The rename below releases the old file. Secure delete names it first.
+    let wipe = db.stage_replaced_image_wipe().await?;
 
     // Compacted pages sit in the cache under source page ids. They must not
     // answer a source read, and a dirty one must not reach the live file.
@@ -78,6 +83,9 @@ pub(super) async fn atomic_dense_repack<V: Vfs + Clone>(
             let outcome = commit_swap(db, state, visibility, &scratch, pending).await;
             // The swap either reset the cache itself or poisoned the handle.
             unpublished.disarm();
+            if outcome.is_ok() {
+                db.finish_replaced_image_wipe(wipe).await;
+            }
             outcome
         }
         Err(e) => {
@@ -85,7 +93,10 @@ pub(super) async fn atomic_dense_repack<V: Vfs + Clone>(
             // once the cache drops the compacted pages. The caller receives the
             // original error.
             drop(unpublished);
-            db.vfs.remove(&scratch).await.ok();
+            db.discard_staged_image_wipe(wipe).await;
+            if let Err(error) = remove_file_if_present(&*db.vfs, &scratch, removal).await {
+                tracing::warn!(%error, "compaction scratch stayed; the next open removes it");
+            }
             Err(e)
         }
     }

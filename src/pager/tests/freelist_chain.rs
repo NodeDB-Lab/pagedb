@@ -32,6 +32,7 @@ async fn fresh_pager() -> Arc<Pager<MemVfs>> {
         dek_lru_capacity: 16,
         observer_retry_count: 0,
         metrics_enabled: false,
+        secure_delete: false,
     };
     Arc::new(Pager::open(MemVfs::new(), mk, cfg).await.unwrap())
 }
@@ -50,7 +51,7 @@ async fn round_trip(total: u64, host_count: usize) {
         .collect();
     const BUMP_BASE: u64 = 500_000;
 
-    let (head, new_next) = rewrite_chain(
+    let rewritten = rewrite_chain(
         &pager,
         REALM,
         PAGE,
@@ -61,6 +62,7 @@ async fn round_trip(total: u64, host_count: usize) {
     )
     .await
     .unwrap_or_else(|e| panic!("rewrite_chain(total={total}, hosts={host_count}): {e:?}"));
+    let (head, new_next) = (rewritten.head, rewritten.next_page);
 
     // The whole chain must read back cleanly — every linked page written.
     let (got, chain_pages) = read_chain(&pager, REALM, head)

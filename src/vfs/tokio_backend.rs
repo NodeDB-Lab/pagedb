@@ -223,6 +223,12 @@ impl Vfs for TokioVfs {
         }
     }
 
+    async fn hard_link(&self, from: &str, to: &str) -> Result<()> {
+        let f = self.resolve(from)?;
+        let t = self.resolve(to)?;
+        fs::hard_link(&f, &t).await.map_err(PagedbError::Io)
+    }
+
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
         let f = self.resolve(from)?;
         let t = self.resolve(to)?;

@@ -1,8 +1,8 @@
 //! `Pager`: struct, constructors, accessors, and epoch key management.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomOrd};
+use std::sync::{Arc, Weak};
 
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -41,6 +41,9 @@ pub struct Pager<V: Vfs> {
     /// under the `files` lock. A handle or a main page fetched under an older
     /// value is never cached.
     pub(super) handle_generation: AtomicU64,
+    /// Main handles closed by [`Pager::close_main_handle`]. A live entry is an
+    /// in-flight read that can still read the file the handle opened.
+    pub(super) retired_main_handles: parking_lot::Mutex<Vec<Weak<AsyncMutex<V::File>>>>,
     pub(super) dek_lru: parking_lot::Mutex<DekLru>,
     pub(super) main_nonce: parking_lot::Mutex<MainDbNonceGen>,
     /// Header key and A/B cursor for the live `main.db`, installed by the owning
@@ -105,6 +108,7 @@ impl<V: Vfs + Clone> Pager<V> {
             journal_nonces: parking_lot::Mutex::new(BTreeMap::new()),
             files: AsyncMutex::new(BTreeMap::new()),
             handle_generation: AtomicU64::new(0),
+            retired_main_handles: parking_lot::Mutex::new(Vec::new()),
             inner,
             active_epoch: AtomicU64::new(self.active_epoch.load(AtomOrd::SeqCst)),
             read_only: AtomicBool::new(true),
@@ -206,6 +210,7 @@ impl<V: Vfs> Pager<V> {
             journal_nonces: parking_lot::Mutex::new(BTreeMap::new()),
             files: AsyncMutex::new(BTreeMap::new()),
             handle_generation: AtomicU64::new(0),
+            retired_main_handles: parking_lot::Mutex::new(Vec::new()),
             inner,
             active_epoch: AtomicU64::new(initial_epoch),
             read_only: AtomicBool::new(false),

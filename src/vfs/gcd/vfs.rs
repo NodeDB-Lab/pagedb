@@ -123,6 +123,12 @@ impl Vfs for GcdVfs {
         .await
     }
 
+    async fn hard_link(&self, from: &str, to: &str) -> Result<()> {
+        let f = self.resolve(from)?;
+        let t = self.resolve(to)?;
+        offload(move || std::fs::hard_link(&f, &t).map_err(PagedbError::Io)).await
+    }
+
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
         let f = self.resolve(from)?;
         let t = self.resolve(to)?;

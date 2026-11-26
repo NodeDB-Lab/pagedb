@@ -1,5 +1,6 @@
 //! Online rekey implementation split by durable concern.
 
+mod catalog_commit;
 mod fork;
 mod history_preflight;
 pub(crate) mod intent;

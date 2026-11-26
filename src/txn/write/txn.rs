@@ -232,8 +232,9 @@ impl<'db, V: Vfs + Clone> WriteTxn<'db, V> {
         // cannot be removed now will not become removable by being retried on
         // every subsequent transaction.
         let orphaned = std::mem::take(&mut *db.orphaned_spill_paths.lock());
+        let removal = db.pager.file_removal();
         for path in orphaned {
-            let _ = db.vfs.remove(&path).await;
+            let _ = crate::vfs::remove_file(&*db.vfs, &path, removal).await;
         }
 
         Ok(Self {

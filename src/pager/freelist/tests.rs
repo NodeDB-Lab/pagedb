@@ -34,6 +34,7 @@ async fn test_pager() -> Arc<Pager<MemVfs>> {
         dek_lru_capacity: 16,
         observer_retry_count: 0,
         metrics_enabled: true,
+        secure_delete: false,
     };
     Arc::new(Pager::open(MemVfs::new(), mk, config).await.unwrap())
 }
@@ -262,10 +263,10 @@ async fn prefix_rewrite_splices_onto_the_retained_tail() {
     let mut entries = prefix.entries.clone();
     entries.extend(prefix.chain_pages.iter().map(|&page_id| (0, page_id)));
 
-    let (new_head, next_page) =
-        rewrite_chain(&pager, REALM, PAGE, entries, Vec::new(), 700, prefix.tail)
-            .await
-            .unwrap();
+    let rewritten = rewrite_chain(&pager, REALM, PAGE, entries, Vec::new(), 700, prefix.tail)
+        .await
+        .unwrap();
+    let (new_head, next_page) = (rewritten.head, rewritten.next_page);
 
     let (all, chain_pages) = read_chain(&pager, REALM, new_head).await.unwrap();
     let names: BTreeSet<u64> = all.iter().map(|&(_, page_id)| page_id).collect();
@@ -299,7 +300,7 @@ async fn an_empty_prefix_publishes_the_retained_tail() {
     let head = lay_chain(&pager, &laid).await;
 
     let prefix = read_chain_prefix(&pager, REALM, head, 1).await.unwrap();
-    let (new_head, _next) = rewrite_chain(
+    let new_head = rewrite_chain(
         &pager,
         REALM,
         PAGE,
@@ -309,7 +310,8 @@ async fn an_empty_prefix_publishes_the_retained_tail() {
         prefix.tail,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .head;
 
     assert_eq!(new_head, 61);
     let (all, _) = read_chain(&pager, REALM, new_head).await.unwrap();

@@ -3,6 +3,7 @@
 
 mod commit;
 mod counter;
+mod freed_invariant;
 mod spill;
 #[cfg(test)]
 mod tests;

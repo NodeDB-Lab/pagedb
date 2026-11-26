@@ -31,10 +31,25 @@ impl<V: Vfs> Pager<V> {
     /// before the rename releases the file. The close after it drops any handle
     /// a read reopened in between. The generation then stops a read that fetched
     /// from the old inode from caching its handle or its page.
+    ///
+    /// The closed handle is kept as a weak reference. An in-flight read that
+    /// took it before the close keeps it alive until that read returns.
     pub async fn close_main_handle(&self) {
         let mut files = self.files.lock().await;
         self.handle_generation.fetch_add(1, AtomOrd::SeqCst);
-        files.remove(&FileKey::Main);
+        if let Some(handle) = files.remove(&FileKey::Main) {
+            let mut retired = self.retired_main_handles.lock();
+            retired.retain(|weak| weak.strong_count() > 0);
+            retired.push(Arc::downgrade(&handle));
+        }
+    }
+
+    /// Whether every main handle closed so far is released, so no read in
+    /// flight can still read a file those handles opened.
+    pub(crate) fn closed_main_handles_released(&self) -> bool {
+        let mut retired = self.retired_main_handles.lock();
+        retired.retain(|weak| weak.strong_count() > 0);
+        retired.is_empty()
     }
 
     /// The cached handle for `file`, opening and caching one on a miss.

@@ -408,6 +408,10 @@ where
         self.inner.remove(path).await
     }
 
+    async fn hard_link(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.hard_link(from, to).await
+    }
+
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
         let target = canonical_native_path(to)?;
         let fault = take_gate(

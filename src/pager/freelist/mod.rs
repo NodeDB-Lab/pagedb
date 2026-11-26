@@ -22,6 +22,7 @@
 pub(crate) mod budget;
 pub(crate) mod layout;
 pub(crate) mod read;
+pub(crate) mod scrub;
 pub(crate) mod write;
 
 #[cfg(test)]
@@ -32,6 +33,7 @@ pub use layout::CHAIN_METADATA_CID;
 pub use read::{
     ChainTail, ChainWalk, count_at_or_above_floor, count_chain, read_chain, read_chain_prefix,
 };
+pub(crate) use scrub::{retag_for_scrub, uncarved};
 pub use write::rewrite_chain;
 
 // Forging a chain by hand is a test-only need: production writes go through

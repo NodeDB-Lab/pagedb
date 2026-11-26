@@ -103,6 +103,13 @@ impl Vfs for NativeVfs {
         }
     }
 
+    async fn hard_link(&self, from: &str, to: &str) -> Result<()> {
+        match self {
+            Self::Iouring(vfs) => vfs.hard_link(from, to).await,
+            Self::Tokio(vfs) => vfs.hard_link(from, to).await,
+        }
+    }
+
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
         match self {
             Self::Iouring(vfs) => vfs.rename(from, to).await,

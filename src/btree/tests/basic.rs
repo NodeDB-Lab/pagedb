@@ -32,6 +32,7 @@ pub(super) async fn fresh_pager() -> Arc<Pager<MemVfs>> {
         dek_lru_capacity: 16,
         observer_retry_count: 0,
         metrics_enabled: true,
+        secure_delete: false,
     };
     Arc::new(Pager::open(MemVfs::new(), mk, cfg).await.unwrap())
 }

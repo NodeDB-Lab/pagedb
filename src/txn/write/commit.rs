@@ -47,11 +47,13 @@ use crate::pager::header::commit_header;
 use crate::pager::structural_header::MainDbHeaderFields;
 use crate::vfs::Vfs;
 use crate::{CommitId, Result};
+use rustc_hash::FxHashSet;
 use std::collections::HashSet;
 
 use super::super::db::{
     CommitHistoryMeta, PendingWriterState, RETAIN_POLICY_TAG_DISABLED, encode_free_list_root,
 };
+use super::freed_invariant::assert_freed_pages_unreachable;
 use super::txn::WriteTxn;
 
 impl<V: Vfs + Clone> WriteTxn<'_, V> {
@@ -202,6 +204,20 @@ impl<V: Vfs + Clone> WriteTxn<'_, V> {
         // store (and, short of that, is severe write amplification).
         entries.extend(old_chain.iter().map(|&pid| (CHAIN_METADATA_CID, pid)));
 
+        // Secure delete blanks every page this rewrite can overwrite, and
+        // retags it so a later rewrite skips it.
+        let scrub_planned = if self.db.pager.secure_delete() {
+            let safe = scrub_safe_pages(
+                &host_candidates,
+                &all_freed,
+                self.guard.next_page_id,
+                &consumed,
+            );
+            freelist::retag_for_scrub(&mut entries, &safe)
+        } else {
+            Vec::new()
+        };
+
         // The reader-stall policy fires only on entries a live reader is
         // genuinely holding — those at or above the oldest reader pin. Entries
         // below it are being recycled and must not count, or an inherited-but-
@@ -278,7 +294,7 @@ impl<V: Vfs + Clone> WriteTxn<'_, V> {
         // splice it onto the retained tail. When the window covered the whole
         // chain `retained_tail` is 0 and this is a full rewrite, exactly as
         // before.
-        let (new_free_list_root, new_next_page) = freelist::rewrite_chain(
+        let rewritten = freelist::rewrite_chain(
             &self.db.pager,
             self.db.realm_id,
             self.db.page_size,
@@ -288,12 +304,20 @@ impl<V: Vfs + Clone> WriteTxn<'_, V> {
             retained_tail,
         )
         .await?;
-        pending.next_page_id = new_next_page;
+        let new_free_list_root = rewritten.head;
+        pending.next_page_id = rewritten.next_page;
         // The head's suffix summary covers the whole chain. The head is dirty in
         // the cache unless the window rewrote no entries. In that case it is the
         // retained tail, which is one page read.
         let new_free_list_entries =
             freelist::count_chain(&self.db.pager, self.db.realm_id, new_free_list_root).await?;
+        // The blank pages reach disk in the flush below, before the header that
+        // publishes their retagged entries.
+        let scrub = freelist::uncarved(scrub_planned, &rewritten.carved);
+        self.db
+            .pager
+            .write_blank_free_pages(&scrub, self.db.realm_id, None)
+            .await?;
 
         // ── Flush + header swap ──────────────────────────────────────────────
         self.db.pager.flush_main(self.db.realm_id).await?;
@@ -422,109 +446,30 @@ impl<V: Vfs + Clone> WriteTxn<'_, V> {
     }
 }
 
-#[derive(Debug)]
-enum FreedPageInvariantViolation {
-    Dangling {
-        commit_id: u64,
-        tree_name: &'static str,
-        root: u64,
-        description: String,
-    },
-    Traversal {
-        commit_id: u64,
-        tree_name: &'static str,
-        root: u64,
-        error: PagedbError,
-    },
-    ReachableFreed {
-        commit_id: u64,
-        page_id: u64,
-    },
-}
-
-impl std::fmt::Display for FreedPageInvariantViolation {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Dangling {
-                commit_id,
-                tree_name,
-                root,
-                description,
-            } => write!(
-                formatter,
-                "PAGEDB INVARIANT VIOLATED: commit {commit_id} \
-                 {tree_name}_root={root}: {description}"
-            ),
-            Self::Traversal {
-                commit_id,
-                tree_name,
-                root,
-                error,
-            } => write!(
-                formatter,
-                "PAGEDB INVARIANT VIOLATED: commit {commit_id} could not traverse the \
-                 new {tree_name} tree rooted at page {root}: {error}"
-            ),
-            Self::ReachableFreed { commit_id, page_id } => write!(
-                formatter,
-                "PAGEDB INVARIANT VIOLATED: commit {commit_id} freed page {page_id}, but it is \
-                 still reachable from the new data/catalog/history roots"
-            ),
-        }
-    }
-}
-
-/// Reject a candidate commit that would free a page still reachable from any
-/// of its live trees, or whose live trees cannot be authenticated and decoded.
+/// Pages this commit can overwrite with a blank `Free` page.
 ///
-/// Each root is walked twice, and the two walks are not redundant.
-/// `find_dangling` selects a node's decoder from the node body's own header
-/// byte and reports the first bad *pointer* with its parent, which is what
-/// localizes a use-after-free. `collect_all_page_ids` selects the decoder from
-/// the *authenticated* envelope kind, so it also catches a page whose envelope
-/// and body disagree — invisible to the first walk — and its error must be
-/// propagated rather than dropped, or the freed-set check below would pass
-/// merely because the reachable set came back short.
-async fn assert_freed_pages_unreachable<V: Vfs + Clone>(
-    db: &super::super::db::Db<V>,
-    roots: [(&'static str, u64); 3],
-    next_page_id: u64,
-    freed: &HashSet<u64>,
-    commit_id: u64,
-) -> std::result::Result<(), FreedPageInvariantViolation> {
-    let mut reachable = std::collections::BTreeSet::new();
-    for (tree_name, root) in roots.into_iter().filter(|(_, root)| *root != 0) {
-        let tree = crate::btree::BTree::open(
-            db.pager.clone(),
-            db.realm_id,
-            root,
-            next_page_id,
-            db.page_size,
-        );
-        if let Some(description) = tree.find_dangling().await {
-            return Err(FreedPageInvariantViolation::Dangling {
-                commit_id,
-                tree_name,
-                root,
-                description,
-            });
-        }
-        tree.collect_all_page_ids(&mut reachable)
-            .await
-            .map_err(|error| FreedPageInvariantViolation::Traversal {
-                commit_id,
-                tree_name,
-                root,
-                error,
-            })?;
-    }
-
-    for page_id in reachable {
-        if freed.contains(&page_id) {
-            return Err(FreedPageInvariantViolation::ReachableFreed { commit_id, page_id });
-        }
-    }
-    Ok(())
+/// Two sets qualify, and no reader, retained root, or durable header names
+/// either:
+/// - `host_candidates`: free pages below the reclamation floor that this
+///   commit did not reuse. The chain rewrite hosts itself on the same pages.
+/// - Pages this commit frees that were never named by the durable header. Each
+///   one was bump-allocated at or past `reuse_threshold` or drawn from the
+///   allocator cache. The trees recycle them in-session on the same proof.
+///
+/// A page this commit frees below `reuse_threshold` and not drawn from the
+/// cache is still live under the durable header. It waits for a later commit,
+/// which finds it below the floor in its scanned window.
+fn scrub_safe_pages(
+    host_candidates: &[u64],
+    all_freed: &[u64],
+    reuse_threshold: u64,
+    consumed: &FxHashSet<u64>,
+) -> HashSet<u64> {
+    let in_session = all_freed
+        .iter()
+        .copied()
+        .filter(|page_id| *page_id >= reuse_threshold || consumed.contains(page_id));
+    host_candidates.iter().copied().chain(in_session).collect()
 }
 
 fn page_size_log2(page_size: usize) -> Result<u8> {
@@ -554,6 +499,7 @@ mod tests {
     use std::process::Command;
     use std::sync::Arc;
 
+    use super::super::freed_invariant::FreedPageInvariantViolation;
     use super::*;
     use crate::OpenOptions;
     use crate::pager::PageKind;

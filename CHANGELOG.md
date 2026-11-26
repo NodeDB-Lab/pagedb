@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format is based on 
 
 ### Added
 
+- **Secure delete** — `OpenOptions::secure_delete` (`with_secure_delete`, default `false`) overwrites freed storage. A freed `main.db` page gets a sealed, zeroed `Free` page once no reader, retained history row, or durable header can read it. The first commit whose free-list window holds the page below the reclamation floor writes it, before that commit's header. A page the same commit allocated and freed is blanked in that commit. `compact_now` and `rekey_db` blank every such free page in place before their rename. Compaction, rekey, incremental apply, and `rekey_into_writer` give the old `main.db` a second name, `main.db.wipe.<n>`, before the rename, and zero-fill it once no read in flight can reach it. A writable open or `gc_now` finishes a wipe that a crash or a held read left pending. A removed segment file, spill file, or scratch image is zero-filled and synced before the unlink. The new `Vfs::hard_link` method backs the second name. Its default returns `Unsupported`, and such a backend, OPFS included, releases the replaced image unwiped. Free-list entries for blanked pages carry the `0` tag, so later commits skip them. The on-disk format does not change.
+
 - **Bounded key scans** — `ReadTxn::scan_keys` returns ascending snapshot keys with optional inclusive start, exclusive end, and record limit. Overflow values remain unread.
 
 - **Reader observability** — `DbStats` gains `oldest_reader_commit_id`, `oldest_reader_age_ms` (both `None` when no reader is registered) and `tracked_readers_non_abortable` (`u32`), so a long-lived read transaction that holds back free-page reuse is visible from `Db::stats()`.

@@ -313,6 +313,7 @@ impl<V: Vfs + Clone> Db<V> {
             dek_lru_capacity: 256,
             observer_retry_count: 0,
             metrics_enabled: options.metrics_enabled,
+            secure_delete: options.secure_delete,
         };
         let vfs_arc = Arc::new(vfs);
         let vfs_for_pager = V::clone(&*vfs_arc);

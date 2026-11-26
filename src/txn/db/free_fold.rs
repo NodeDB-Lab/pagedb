@@ -90,7 +90,7 @@ impl<V: Vfs + Clone> Db<V> {
                 .into_iter()
                 .map(|page_id| (crate::pager::freelist::CHAIN_METADATA_CID, page_id)),
         );
-        let (root_page_id, next_page_id) = crate::pager::freelist::rewrite_chain(
+        let rewritten = crate::pager::freelist::rewrite_chain(
             &self.pager,
             self.realm_id,
             self.page_size,
@@ -100,6 +100,7 @@ impl<V: Vfs + Clone> Db<V> {
             window.tail,
         )
         .await?;
+        let (root_page_id, next_page_id) = (rewritten.head, rewritten.next_page);
         // The head is dirty in the cache unless the window rewrote no entries.
         let entries =
             crate::pager::freelist::count_chain(&self.pager, self.realm_id, root_page_id).await?;

@@ -14,8 +14,19 @@ use super::layout::{
 };
 use super::read::ChainTail;
 
+/// What [`rewrite_chain`] wrote.
+#[derive(Debug)]
+pub struct RewrittenChain {
+    /// The chain head, or the retained tail's head when no entries remain.
+    pub head: u64,
+    /// The allocation cursor after any bump-allocated chain pages.
+    pub next_page: u64,
+    /// Host candidates that hold chain pages. Their entries left the chain.
+    pub carved: HashSet<u64>,
+}
+
 /// Persist `entries` as a fresh chain prefix spliced onto `tail`, returning the
-/// new head page id and the updated `next_page` cursor.
+/// head page id, the updated `next_page` cursor, and the carved hosts.
 ///
 /// `tail` is the part of the old chain that is *not* being rewritten
 /// ([`ChainTail::EMPTY`] when the whole chain is), named together with what it
@@ -39,7 +50,7 @@ pub async fn rewrite_chain<V: Vfs + Clone>(
     host_candidates: Vec<u64>,
     next_page: u64,
     tail: ChainTail,
-) -> Result<(u64, u64)> {
+) -> Result<RewrittenChain> {
     let cap = chain_capacity(page_size);
     let total = entries.len();
     let mut next = next_page;
@@ -70,7 +81,11 @@ pub async fn rewrite_chain<V: Vfs + Clone>(
     }
     entries.retain(|(_, pid)| !carved.contains(pid));
     let head = write_chain(pager, realm_id, page_size, &chain_pages, &entries, tail).await?;
-    Ok((head, next))
+    Ok(RewrittenChain {
+        head,
+        next_page: next,
+        carved,
+    })
 }
 
 /// Write `entries` across the supplied `chain_pages` (which must provide enough

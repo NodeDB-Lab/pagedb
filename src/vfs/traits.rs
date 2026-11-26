@@ -40,6 +40,16 @@ pub trait Vfs: Send + Sync {
     /// data after the rename.
     fn rename(&self, from: &str, to: &str) -> impl Future<Output = Result<()>> + Send;
 
+    /// Give the file at `from` a second name, `to`, as POSIX `link` does. Both
+    /// names then reach the same bytes. Fails if `to` exists.
+    ///
+    /// A backend without hard links keeps this default, which returns
+    /// `PagedbError::Unsupported`.
+    fn hard_link(&self, from: &str, to: &str) -> impl Future<Output = Result<()>> + Send {
+        let _ = (from, to);
+        async { Err(PagedbError::Unsupported) }
+    }
+
     /// List entries at `path`. Order is unspecified.
     fn list_dir(&self, path: &str) -> impl Future<Output = Result<Vec<String>>> + Send;
 
@@ -118,18 +128,6 @@ pub(crate) async fn read_exact_at<F: VfsFile + ?Sized>(
         buf = buf.split_at_mut(read).1;
     }
     Ok(())
-}
-
-/// Remove `path`, treating a file that is already gone as removed.
-///
-/// Used for crash-cleanup of scratch files, where absence counts as success.
-/// Only a real backend error returns as `Err`.
-pub(crate) async fn remove_if_present<V: Vfs>(vfs: &V, path: &str) -> Result<()> {
-    match vfs.remove(path).await {
-        Ok(()) => Ok(()),
-        Err(PagedbError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
 }
 
 /// Validate one positional read result and advance its offset.

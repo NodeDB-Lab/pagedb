@@ -25,7 +25,7 @@ use crate::pager::core::RebuildImage;
 #[cfg(test)]
 use crate::txn::db::core::RekeyTestFault;
 use crate::txn::db::{Db, WriterState};
-use crate::vfs::{Vfs, remove_if_present};
+use crate::vfs::{Vfs, remove_file_if_present};
 
 use super::seal::ScratchImage;
 use super::swap::TargetKeys;
@@ -66,7 +66,9 @@ impl<V: Vfs + Clone> Db<V> {
         target_header_key: &DerivedKey,
     ) -> Result<()> {
         let scratch = format!("{}.rekey", self.main_db_path);
-        remove_if_present(&*self.vfs, &scratch).await?;
+        remove_file_if_present(&*self.vfs, &scratch, self.pager.file_removal()).await?;
+        // The rename below releases the old file. Secure delete names it first.
+        let wipe = self.stage_replaced_image_wipe().await?;
         let image = self.pager.rebuild_image(
             self.realm_id,
             scratch.clone(),
@@ -93,11 +95,13 @@ impl<V: Vfs + Clone> Db<V> {
                 // The swap either reset the cache itself or poisoned the handle.
                 unpublished.disarm();
                 outcome?;
+                self.finish_replaced_image_wipe(wipe).await;
                 intent.stage = RekeyStage::MainDone;
                 Ok(())
             }
             Err(error) => {
                 drop(unpublished);
+                self.discard_staged_image_wipe(wipe).await;
                 Err(self.abandon_scratch(&scratch, intent, error).await)
             }
         }
@@ -140,7 +144,9 @@ impl<V: Vfs + Clone> Db<V> {
                 return error;
             }
         }
-        if let Err(remove_error) = remove_if_present(&*self.vfs, scratch).await {
+        if let Err(remove_error) =
+            remove_file_if_present(&*self.vfs, scratch, self.pager.file_removal()).await
+        {
             tracing::warn!(
                 %remove_error,
                 "rekey scratch stayed on disk, and the next open removes it"

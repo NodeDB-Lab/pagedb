@@ -17,7 +17,7 @@ use super::super::catalog::history_policy::proves_unreadable_pages;
 #[cfg(test)]
 use super::super::core::RekeyTestFault;
 use super::super::core::{Db, WriterState};
-use super::main::RekeyCatalogCommit;
+use super::catalog_commit::RekeyCatalogCommit;
 
 /// Catalog rows read per batch while rekey walks segment and progress rows. A
 /// segment row is a fixed-width authenticated value plus a name capped at

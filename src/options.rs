@@ -81,6 +81,7 @@ impl Default for RetainPolicy {
 /// | `reader_stall_threshold_pages` | 100_000 |
 /// | `observer_retry_count` | 3 |
 /// | `cipher` | `Aes256Gcm` |
+/// | `secure_delete` | `false` |
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
@@ -146,6 +147,35 @@ pub struct OpenOptions {
     /// it here is therefore a one-time decision made at bootstrap — which is
     /// also why it is an open option rather than a runtime switch.
     pub cipher: CipherId,
+
+    /// Overwrite freed storage so deleted bytes do not stay on disk.
+    ///
+    /// With this on:
+    /// - A freed `main.db` page gets a zeroed `Free` page once no reader,
+    ///   retained history row, or durable header can still read it. The write
+    ///   goes through the normal sealed page path.
+    /// - A `main.db` image that compaction, rekey, incremental apply, or
+    ///   `rekey_into_writer` replaces by rename is zero-filled once no read in
+    ///   flight can reach it. A crash leaves the image under a second name,
+    ///   `main.db.wipe.<n>`, and the next writable open wipes it.
+    /// - A removed segment file, transaction spill file, or scratch image is
+    ///   zero-filled and synced before it is unlinked.
+    ///
+    /// Scope:
+    /// - Pages that retained commit history still holds stay intact until
+    ///   that history is released. Use `RetainPolicy::Disabled` or a short
+    ///   policy to release them sooner.
+    /// - A backend without hard links, such as OPFS, cannot wipe a replaced
+    ///   `main.db` image. Compaction and rekey still blank its free pages that
+    ///   nothing can read before the rename.
+    /// - Another `Db` handle, in this process or another, that still has the
+    ///   replaced image open reads zeros after the wipe and must reopen.
+    /// - Overwriting in place does not guarantee physical erasure on
+    ///   copy-on-write filesystems or on SSDs, which can keep old blocks.
+    ///   Full-disk encryption, with its key discarded, is the guarantee there.
+    ///
+    /// Read once at open. Default: `false`.
+    pub secure_delete: bool,
 }
 
 impl Default for OpenOptions {
@@ -161,6 +191,7 @@ impl Default for OpenOptions {
             metrics_enabled: true,
             anchor_budget: crate::crypto::nonce::DEFAULT_ANCHOR_BUDGET,
             cipher: CipherId::Aes256Gcm,
+            secure_delete: false,
         }
     }
 }
@@ -240,6 +271,14 @@ impl OpenOptions {
     #[must_use]
     pub fn with_cipher(mut self, v: CipherId) -> Self {
         self.cipher = v;
+        self
+    }
+
+    /// Overwrite freed pages and removed segment files before their space is
+    /// released. See [`OpenOptions::secure_delete`].
+    #[must_use]
+    pub fn with_secure_delete(mut self, v: bool) -> Self {
+        self.secure_delete = v;
         self
     }
 }

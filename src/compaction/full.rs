@@ -81,6 +81,9 @@ async fn compact_now_inner<V: Vfs + Clone>(db: &Db<V>) -> Result<CompactStats> {
     // atomic rename; main.db is never modified until the rename (see
     // `super::repack`).
     if state.free_list_root_page_id != 0 {
+        // The rename releases the old file unwritten. Secure delete blanks its
+        // free pages first.
+        db.blank_free_pages_in_place(&state).await?;
         let repack = super::repack::atomic_dense_repack(db, &mut state, &visibility_guard).await?;
         result.main_db_pages_reclaimed = repack.pages_reclaimed;
         result.bytes_truncated = repack.bytes_truncated;

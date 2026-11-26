@@ -195,6 +195,7 @@ mod tests {
             dek_lru_capacity: 16,
             observer_retry_count: 0,
             metrics_enabled: true,
+            secure_delete: false,
         };
         let pager = Arc::new(Pager::open(MemVfs::new(), mk, config).await.unwrap());
         BTree::open(pager, RealmId::new([1; 16]), 0, 4, PAGE)

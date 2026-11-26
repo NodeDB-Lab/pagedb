@@ -455,6 +455,7 @@ mod tests {
             dek_lru_capacity: 32,
             observer_retry_count: 0,
             metrics_enabled: false,
+            secure_delete: false,
         };
         crate::pager::Pager::open(crate::vfs::memory::MemVfs::new(), mk, cfg)
             .await

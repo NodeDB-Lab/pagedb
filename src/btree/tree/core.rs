@@ -523,6 +523,7 @@ mod tests {
             dek_lru_capacity: 16,
             observer_retry_count: 0,
             metrics_enabled: true,
+            secure_delete: false,
         };
         let pager = Arc::new(Pager::open(MemVfs::new(), mk, cfg).await.unwrap());
         let realm = RealmId::new([1; 16]);

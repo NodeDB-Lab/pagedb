@@ -24,6 +24,10 @@ pub struct PagerConfig {
     /// When `false`, buffer-pool hit/miss counters are not bumped on each
     /// page read. Default in `with_defaults`: `true`.
     pub metrics_enabled: bool,
+    /// When `true`, a freed page that nothing can read any more is overwritten
+    /// with a blank `Free` page, and a removed segment file is zero-filled
+    /// before it is unlinked.
+    pub secure_delete: bool,
 }
 
 impl PagerConfig {
@@ -50,6 +54,7 @@ impl PagerConfig {
             dek_lru_capacity: 256,
             observer_retry_count: 0,
             metrics_enabled: true,
+            secure_delete: false,
         }
     }
 }

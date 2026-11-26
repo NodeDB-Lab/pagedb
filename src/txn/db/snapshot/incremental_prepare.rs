@@ -98,7 +98,13 @@ impl<V: Vfs + Clone> Db<V> {
         // Assemble the target beside the live file. `main.db` is not opened for
         // writing anywhere in this method; the rename below is the only thing
         // that changes it.
-        clone_base_image(&*self.vfs, &self.main_db_path, staged_image).await?;
+        clone_base_image(
+            &*self.vfs,
+            &self.main_db_path,
+            staged_image,
+            self.pager.file_removal(),
+        )
+        .await?;
         let pages_applied =
             write_delta_into_image(&*self.vfs, staged_image, src_path, page_size, &plan).await?;
 

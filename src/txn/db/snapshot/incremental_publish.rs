@@ -72,6 +72,8 @@ impl<V: Vfs + Clone> Db<V> {
         // image also uses. A drop before the rename takes them out of the cache.
         // The guard fires under the writer lock, so every dirty page is this apply's.
         let unpublished = self.discard_unpublished_pages_on_drop();
+        // The rename below releases the base image. Secure delete names it first.
+        let wipe = self.stage_replaced_image_wipe().await?;
 
         // Reader admission is closed, so this answer stays true through the
         // swap. It catches a reader admitted after the screen in the prepare.
@@ -129,6 +131,7 @@ impl<V: Vfs + Clone> Db<V> {
             .await?;
         // The swap reset the cache, so the staged pages are gone.
         unpublished.disarm();
+        self.finish_replaced_image_wipe(wipe).await;
 
         // The target image is durable. Advance only internal writer state;
         // prior readers remain on the old snapshot until the nonce anchor and
@@ -222,6 +225,14 @@ impl<V: Vfs + Clone> Db<V> {
         // before the chain pages flush into it, so no observable point has a
         // header naming pages the image does not contain.
         self.ensure_image_covers_cursor(staged_image, staged_free_list.next_page_id)
+            .await?;
+        // Blank pages land in the staged image with the chain that retags them.
+        self.pager
+            .write_blank_free_pages(
+                &staged_free_list.scrub_page_ids,
+                self.realm_id,
+                Some(staged_image),
+            )
             .await?;
         // Everything this apply wrote through the Pager lands in the staged image,
         // never in the live file. That covers the chain and any relocated history.

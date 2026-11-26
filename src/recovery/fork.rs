@@ -9,7 +9,7 @@
 use crate::Result;
 use crate::errors::PagedbError;
 use crate::segment::writer::{FORK_DIR, STAGING_DIR};
-use crate::vfs::Vfs;
+use crate::vfs::{FileRemoval, Vfs, remove_file};
 
 /// Move every fork segment into staging. Returns the number moved.
 ///
@@ -35,18 +35,18 @@ pub(crate) async fn adopt_forked_segments<V: Vfs>(vfs: &V) -> Result<u64> {
     Ok(count)
 }
 
-/// Remove every fork segment. Returns the number removed.
+/// Remove every fork segment as `removal` selects. Returns the number removed.
 ///
 /// A fork calls this before it starts, to drop what an earlier attempt
 /// wrote without publishing.
-pub(crate) async fn discard_forked_segments<V: Vfs>(vfs: &V) -> Result<u64> {
+pub(crate) async fn discard_forked_segments<V: Vfs>(vfs: &V, removal: FileRemoval) -> Result<u64> {
     let names = forked_segment_names(vfs).await?;
     if names.is_empty() {
         return Ok(0);
     }
     let mut count: u64 = 0;
     for name in names {
-        vfs.remove(&format!("{FORK_DIR}/{name}")).await?;
+        remove_file(vfs, &format!("{FORK_DIR}/{name}"), removal).await?;
         count += 1;
     }
     vfs.sync_dir(FORK_DIR).await?;

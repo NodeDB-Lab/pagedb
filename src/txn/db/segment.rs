@@ -331,10 +331,11 @@ impl<V: Vfs + Clone> Db<V> {
             crate::hex::to_hex_lower(&segment_id),
             commit_id
         );
+        let removal = self.pager.file_removal();
         if self.path_exists(&tomb).await? {
             // A retirement that was interrupted between the rename and the
             // removal below.
-            self.vfs.remove(&tomb).await?;
+            crate::vfs::remove_file(&*self.vfs, &tomb, removal).await?;
             return Ok(SegmentReconciliation::Complete);
         }
         let live = crate::segment::writer::live_path(&segment_id);
@@ -342,7 +343,9 @@ impl<V: Vfs + Clone> Db<V> {
             return Ok(SegmentReconciliation::Complete);
         }
         self.vfs.rename(&live, &tomb).await?;
-        self.vfs.remove(&tomb).await?;
+        // Secure delete zero-fills the parked file before the unlink. The
+        // rename stays first, so the crash boundary does not move.
+        crate::vfs::remove_file(&*self.vfs, &tomb, removal).await?;
         Ok(SegmentReconciliation::Complete)
     }
 

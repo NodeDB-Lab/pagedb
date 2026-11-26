@@ -29,11 +29,16 @@ impl<V: Vfs + Clone> Db<V> {
         let _writer = self.writer.lock().await;
         let _visibility = self.visibility_gate.write().await;
         self.ensure_usable()?;
+        // A replaced `main.db` image that reads in flight held at its swap is
+        // wiped here once they finish.
+        self.resolve_pending_image_wipes().await?;
         let (drained, drained_bytes) = self.try_drain_pending_tombstones().await?;
         // Retirement reclaims each file as it happens, so the drain above is
         // where almost everything is freed. The sweep still runs because a
         // crash between the rename and the removal leaves a file parked here.
-        let (swept, swept_bytes) = crate::recovery::gc::delete_tombstone_files(&*self.vfs).await?;
+        let (swept, swept_bytes) =
+            crate::recovery::gc::delete_tombstone_files(&*self.vfs, self.pager.file_removal())
+                .await?;
         Ok(GcStats {
             reclaimed_segments: drained.saturating_add(swept),
             reclaimed_bytes: drained_bytes.saturating_add(swept_bytes),

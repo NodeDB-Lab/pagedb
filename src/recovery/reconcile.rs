@@ -12,8 +12,8 @@ use crate::segment::authenticated_metadata::{
     ExpectedSegmentPath, authenticate_segment_metadata, validate_expected_path,
 };
 use crate::segment::writer::{STAGING_DIR, staging_path};
-use crate::vfs::Vfs;
 use crate::vfs::types::OpenMode;
+use crate::vfs::{FileRemoval, Vfs, remove_file};
 use crate::{RealmId, Result};
 
 /// Catalog segment rows read per batch while reconciling them at open. A row is
@@ -66,6 +66,7 @@ pub async fn repair_catalog<V: Vfs + Clone>(
     parent_file_id: [u8; 16],
     recovery_commit: u64,
 ) -> Result<Vec<[u8; 16]>> {
+    let removal = pager.file_removal();
     let expected = verify_catalog_entries(
         vfs,
         pager,
@@ -77,7 +78,7 @@ pub async fn repair_catalog<V: Vfs + Clone>(
         true,
     )
     .await?;
-    sweep_orphans(vfs, &expected, recovery_commit).await?;
+    sweep_orphans(vfs, &expected, recovery_commit, removal).await?;
     Ok(expected)
 }
 
@@ -268,7 +269,14 @@ async fn has_orphans<V: Vfs>(vfs: &V, expected: &[[u8; 16]]) -> Result<bool> {
     Ok(false)
 }
 
-async fn sweep_orphans<V: Vfs>(vfs: &V, expected: &[[u8; 16]], recovery_commit: u64) -> Result<()> {
+/// Park live orphans as tombstones and remove staged orphans as `removal`
+/// selects. A staged orphan holds sealed pages that no catalog row names.
+async fn sweep_orphans<V: Vfs>(
+    vfs: &V,
+    expected: &[[u8; 16]],
+    recovery_commit: u64,
+    removal: FileRemoval,
+) -> Result<()> {
     let expected_ids: BTreeSet<[u8; 16]> = expected.iter().copied().collect();
     vfs.mkdir_all("seg/.tombstone").await?;
     let live_entries = vfs.list_dir("seg").await?;
@@ -291,7 +299,7 @@ async fn sweep_orphans<V: Vfs>(vfs: &V, expected: &[[u8; 16]], recovery_commit: 
             continue;
         };
         if !expected_ids.contains(&id) {
-            vfs.remove(&format!("{STAGING_DIR}/{name}")).await?;
+            remove_file(vfs, &format!("{STAGING_DIR}/{name}"), removal).await?;
         }
     }
     vfs.sync_dir("seg").await?;
@@ -311,7 +319,7 @@ mod tests {
     use crate::pager::core::PagerConfig;
     use crate::vfs::memory::MemVfs;
     use crate::vfs::types::OpenMode;
-    use crate::vfs::{Vfs, VfsFile};
+    use crate::vfs::{FileRemoval, Vfs, VfsFile};
     use crate::{RealmId, btree::BTree};
 
     use super::{repair_catalog, sweep_orphans};
@@ -426,7 +434,9 @@ mod tests {
             .unwrap();
         staged_file.write_at(0, b"orphan").await.unwrap();
 
-        sweep_orphans(&vfs, &expected, 77).await.unwrap();
+        sweep_orphans(&vfs, &expected, 77, FileRemoval::Unlink)
+            .await
+            .unwrap();
 
         for id in expected.iter().take(8) {
             let path = crate::segment::writer::live_path(id);

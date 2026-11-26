@@ -146,6 +146,24 @@ impl Vfs for MemVfs {
         Ok(())
     }
 
+    async fn hard_link(&self, from: &str, to: &str) -> Result<()> {
+        let from = &canonical_native_path(from)?;
+        let to = canonical_native_path(to)?;
+        let mut files = self.inner.files.lock();
+        if files.contains_key(&to) {
+            return Err(PagedbError::Io(std::io::Error::from(
+                std::io::ErrorKind::AlreadyExists,
+            )));
+        }
+        let Some(inode) = files.get(from).cloned() else {
+            return Err(PagedbError::Io(std::io::Error::from(
+                std::io::ErrorKind::NotFound,
+            )));
+        };
+        files.insert(to, inode);
+        Ok(())
+    }
+
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
         let from = &canonical_native_path(from)?;
         let to = canonical_native_path(to)?;

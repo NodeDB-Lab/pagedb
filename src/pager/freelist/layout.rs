@@ -45,12 +45,17 @@ use crate::{PagedbError, Result};
 pub(crate) const ENTRY_LEN: usize = 16;
 pub(crate) const PAGE_HEADER_LEN: usize = 36;
 
-/// Freeing-commit tag for pages that only ever hosted the chain itself.
+/// Freeing-commit tag for free pages that hold no user bytes.
 ///
-/// No reader snapshot traverses the free list, so its superseded chain pages
-/// are not gated behind reader pins the way data-page frees are. Real commit
-/// ids start at 1, so this sentinel sits below every reclamation floor and the
-/// pages are recyclable as soon as the header that supersedes them is durable.
+/// Two kinds of page carry it:
+/// - A superseded chain page. No reader snapshot traverses the free list, so
+///   these pages are not gated behind reader pins the way data-page frees are.
+/// - A page that secure delete overwrote with a blank `Free` page. Nothing can
+///   read it before the overwrite, so nothing needs it afterwards.
+///
+/// Real commit ids start at 1, so this sentinel sits below every reclamation
+/// floor and the pages are recyclable as soon as the header that publishes the
+/// tag is durable. Secure delete skips entries with this tag.
 pub const CHAIN_METADATA_CID: u64 = 0;
 
 /// Number of `(commit_id, page_id)` entries one free-list page can hold.
