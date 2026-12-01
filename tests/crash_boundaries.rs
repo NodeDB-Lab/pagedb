@@ -274,6 +274,26 @@ impl BoundaryFile {
     fn power_is_off(&self) -> bool {
         self.power.lock().unwrap().cut.is_some()
     }
+
+    async fn sync_with(&mut self, data_only: bool) -> pagedb::Result<()> {
+        if self.power.lock().unwrap().event() {
+            return Err(BoundaryVfs::injected());
+        }
+        if data_only {
+            self.inner.sync_data().await?;
+        } else {
+            self.inner.sync().await?;
+        }
+        let mut bytes = vec![0u8; usize::try_from(self.inner.len().await?).unwrap()];
+        let read = self.inner.read_at(0, &mut bytes).await?;
+        bytes.truncate(read);
+        self.power
+            .lock()
+            .unwrap()
+            .durable_bytes
+            .insert(self.inode, bytes);
+        Ok(())
+    }
 }
 
 impl VfsFile for BoundaryFile {
@@ -300,19 +320,11 @@ impl VfsFile for BoundaryFile {
     }
 
     async fn sync(&mut self) -> pagedb::Result<()> {
-        if self.power.lock().unwrap().event() {
-            return Err(BoundaryVfs::injected());
-        }
-        self.inner.sync().await?;
-        let mut bytes = vec![0u8; usize::try_from(self.inner.len().await?).unwrap()];
-        let read = self.inner.read_at(0, &mut bytes).await?;
-        bytes.truncate(read);
-        self.power
-            .lock()
-            .unwrap()
-            .durable_bytes
-            .insert(self.inode, bytes);
-        Ok(())
+        self.sync_with(false).await
+    }
+
+    async fn sync_data(&mut self) -> pagedb::Result<()> {
+        self.sync_with(true).await
     }
 
     async fn truncate(&mut self, len: u64) -> pagedb::Result<()> {

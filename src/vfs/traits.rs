@@ -98,6 +98,13 @@ pub trait VfsFile: Send {
         reqs: &[WriteReq<'_>],
     ) -> impl Future<Output = Result<()>> + Send;
     fn sync(&mut self) -> impl Future<Output = Result<()>> + Send;
+    /// Flush modified file data (and only the metadata strictly required to
+    /// retrieve it) to durable storage, analogous to POSIX `fdatasync`.
+    ///
+    /// Backends without a distinct data-only sync default to [`Self::sync`].
+    fn sync_data(&mut self) -> impl Future<Output = Result<()>> + Send {
+        self.sync()
+    }
     fn truncate(&mut self, len: u64) -> impl Future<Output = Result<()>> + Send;
     /// Shrink or extend the file to exactly `len` bytes. Identical to
     /// `truncate`; provided as an explicit alias so callers can use the name

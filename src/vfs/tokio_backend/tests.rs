@@ -95,6 +95,27 @@ async fn write_and_read_round_trip() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn sync_data_round_trip() {
+    let dir = tempdir();
+    let vfs = TokioVfs::new(&dir);
+
+    let mut f = vfs.open("/hello-data", OpenMode::CreateNew).await.unwrap();
+    f.write_at(0, b"pagedb").await.unwrap();
+    f.sync().await.unwrap();
+    f.write_at(0, b"syncdt").await.unwrap();
+    f.sync_data().await.unwrap();
+    drop(f);
+
+    let g = vfs.open("/hello-data", OpenMode::Read).await.unwrap();
+    let mut buf = vec![0u8; 6];
+    let n = g.read_at(0, &mut buf).await.unwrap();
+    assert_eq!(n, 6);
+    assert_eq!(&buf, b"syncdt");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn vectored_read_write() {
     let dir = tempdir();
     let vfs = TokioVfs::new(&dir);
@@ -317,6 +338,25 @@ async fn a_sync_waits_for_a_dropped_write() {
     );
     drop(stall);
     bounded(sync).await.unwrap();
+
+    assert_eq!(std::fs::read(dir.join("file")).unwrap(), DROPPED);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_sync_data_waits_for_a_dropped_write() {
+    let dir = tempdir();
+    let vfs = TokioVfs::new(&dir);
+    let mut file = vfs.open("/file", OpenMode::CreateNew).await.unwrap();
+    let stall = drop_a_write_in_flight(&mut file).await;
+
+    let mut sync_data = Box::pin(file.sync_data());
+    assert!(
+        timeout(PATIENCE, &mut sync_data).await.is_err(),
+        "the sync_data overtook the dropped write"
+    );
+    drop(stall);
+    bounded(sync_data).await.unwrap();
 
     assert_eq!(std::fs::read(dir.join("file")).unwrap(), DROPPED);
     std::fs::remove_dir_all(&dir).ok();

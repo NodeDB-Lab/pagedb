@@ -251,6 +251,9 @@ impl<F: VfsFile + Sync> VfsFile for FailFile<F> {
     async fn sync(&mut self) -> Result<()> {
         self.inner.sync().await
     }
+    async fn sync_data(&mut self) -> Result<()> {
+        self.inner.sync_data().await
+    }
     async fn truncate(&mut self, len: u64) -> Result<()> {
         self.inner.truncate(len).await
     }

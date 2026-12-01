@@ -279,6 +279,10 @@ impl VfsFile for WipeFailFile {
         self.inner.sync().await
     }
 
+    async fn sync_data(&mut self) -> pagedb::Result<()> {
+        self.inner.sync_data().await
+    }
+
     async fn truncate(&mut self, len: u64) -> pagedb::Result<()> {
         self.inner.truncate(len).await
     }

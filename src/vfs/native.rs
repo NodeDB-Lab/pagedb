@@ -196,6 +196,13 @@ impl VfsFile for NativeFile {
         }
     }
 
+    async fn sync_data(&mut self) -> Result<()> {
+        match self {
+            Self::Iouring(file) => file.sync_data().await,
+            Self::Tokio(file) => file.sync_data().await,
+        }
+    }
+
     async fn truncate(&mut self, len: u64) -> Result<()> {
         match self {
             Self::Iouring(file) => file.truncate(len).await,
@@ -268,6 +275,7 @@ mod tests {
         let mut file = vfs.open("/seg/page", OpenMode::CreateNew).await.unwrap();
         file.write_at(0, b"pagedb").await.unwrap();
         file.sync().await.unwrap();
+        file.sync_data().await.unwrap();
         assert_eq!(file.len().await.unwrap(), 6);
         assert!(!file.is_empty().await.unwrap());
 

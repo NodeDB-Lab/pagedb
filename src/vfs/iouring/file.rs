@@ -28,7 +28,7 @@ use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 
 use io_uring::opcode;
-use io_uring::types::Fd;
+use io_uring::types::{Fd, FsyncFlags};
 
 use crate::Result;
 use crate::errors::PagedbError;
@@ -135,6 +135,23 @@ impl IouringFile {
                 Err(PagedbError::Io(abandoned.into_io()))
             }
         }
+    }
+
+    async fn sync_with_flags(&mut self, flags: FsyncFlags) -> Result<()> {
+        let turn = self.order.enter().await;
+        let (file, ring) = self.shared();
+        offload(move || {
+            let _turn = turn;
+            let fd = Fd(file.as_raw_fd());
+            let entry = opcode::Fsync::new(fd).flags(flags).build().user_data(0);
+            // `Fsync` carries no buffer pointer, so there is nothing the
+            // kernel could still be reading; the unit payload makes that
+            // explicit rather than leaving an empty allocation to leak.
+            let (results, ()) = IouringFile::run_cycle(&ring, &[entry], ())?;
+            single_result(&results)?;
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -341,20 +358,11 @@ impl VfsFile for IouringFile {
     }
 
     async fn sync(&mut self) -> Result<()> {
-        let turn = self.order.enter().await;
-        let (file, ring) = self.shared();
-        offload(move || {
-            let _turn = turn;
-            let fd = Fd(file.as_raw_fd());
-            let entry = opcode::Fsync::new(fd).build().user_data(0);
-            // `Fsync` carries no buffer pointer, so there is nothing the
-            // kernel could still be reading; the unit payload makes that
-            // explicit rather than leaving an empty allocation to leak.
-            let (results, ()) = IouringFile::run_cycle(&ring, &[entry], ())?;
-            single_result(&results)?;
-            Ok(())
-        })
-        .await
+        self.sync_with_flags(FsyncFlags::empty()).await
+    }
+
+    async fn sync_data(&mut self) -> Result<()> {
+        self.sync_with_flags(FsyncFlags::DATASYNC).await
     }
 
     async fn truncate(&mut self, len: u64) -> Result<()> {
