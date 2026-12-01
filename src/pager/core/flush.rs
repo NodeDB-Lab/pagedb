@@ -290,7 +290,14 @@ impl<V: Vfs> Pager<V> {
 
         // Issue physical-id-order vectored writes.
         let mut reqs: Vec<WriteReq<'_>> = Vec::with_capacity(prepared.len());
+        let mut max_end = 0u64;
         for ((_, _kind, _birth, wire), offset) in prepared.iter().zip(offsets) {
+            let len = u64::try_from(wire.len())
+                .map_err(|_| PagedbError::arithmetic_overflow("flush write length"))?;
+            let end = offset
+                .checked_add(len)
+                .ok_or_else(|| PagedbError::arithmetic_overflow("flush write end offset"))?;
+            max_end = max_end.max(end);
             reqs.push(WriteReq { offset, buf: wire });
         }
         let alternate_path = match dest {
@@ -302,13 +309,21 @@ impl<V: Vfs> Pager<V> {
             // Alternate destination (compaction's compacted copy, a rekey's
             // rebuild image): open it directly, never via the cached main handle.
             let mut f = self.vfs.open(path, OpenMode::CreateOrOpen).await?;
-            f.write_at_vectored(&reqs).await?;
-            f.sync().await?;
+            let prev_len = f.len().await?;
+            let _ = write_and_sync(&mut f, &reqs, max_end, prev_len).await?;
         } else {
             let file_handle = self.open_file_handle(file).await?;
-            let mut f = file_handle.lock().await;
-            f.write_at_vectored(&reqs).await?;
-            f.sync().await?;
+            let mut guard = file_handle.lock().await;
+            let prev_len = if let Some(len) = guard.synced_len {
+                len
+            } else {
+                let len = guard.file.len().await?;
+                guard.synced_len = Some(len);
+                len
+            };
+            if write_and_sync(&mut guard.file, &reqs, max_end, prev_len).await? {
+                guard.synced_len = Some(max_end);
+            }
         }
         crate::diag::flushed(page_size_u64.saturating_mul(reqs.len() as u64));
 
@@ -356,4 +371,23 @@ fn derive_kind_for_flush(file: FileKey) -> PageKind {
         FileKey::Main => PageKind::BTreeLeaf,
         FileKey::ApplyJournal(_) => PageKind::ApplyJournal,
     }
+}
+
+/// Write `reqs` and sync durably: full `sync` when the batch extends past
+/// `prev_synced_len` so the new file length is durable, or `sync_data` when
+/// overwriting within the already-synced length.
+async fn write_and_sync<F: VfsFile + ?Sized>(
+    file: &mut F,
+    reqs: &[WriteReq<'_>],
+    max_end: u64,
+    prev_synced_len: u64,
+) -> Result<bool> {
+    let extended = max_end > prev_synced_len;
+    file.write_at_vectored(reqs).await?;
+    if extended {
+        file.sync().await?;
+    } else {
+        file.sync_data().await?;
+    }
+    Ok(extended)
 }

@@ -1,6 +1,9 @@
 use crate::crypto::kdf::{derive_hk, derive_mk};
-use crate::pager::header::{ActiveSlot, bootstrap_header, commit_header, open_header};
+use crate::pager::header::{
+    ActiveSlot, HeaderWriteError, bootstrap_header, commit_header, open_header,
+};
 use crate::pager::structural_header::{MainDbHeaderFields, encode_main_db_header};
+use crate::vfs::gated::GatedVfs;
 use crate::vfs::memory::MemVfs;
 use crate::vfs::{OpenMode, Vfs, VfsFile};
 use crate::{CommitId, PagedbError};
@@ -311,4 +314,33 @@ async fn open_reports_corruption_when_truncation_takes_both_slots() {
         matches!(err, PagedbError::Corruption(_)),
         "expected Corruption, got {err:?}"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn commit_header_open_failure_returns_not_started() {
+    let vfs = GatedVfs::new();
+    let hk = hk();
+    bootstrap_header(&vfs, "/main.db", &hk, &sample(1, 12, 0), 4096)
+        .await
+        .unwrap();
+
+    vfs.fail_next_read_write_open("/main.db");
+    let err = commit_header(
+        &vfs,
+        "/main.db",
+        &hk,
+        &sample(2, 12, 0),
+        ActiveSlot::A,
+        4096,
+    )
+    .await
+    .expect_err("open failure must surface as NotStarted");
+    assert!(matches!(
+        err,
+        HeaderWriteError::NotStarted(PagedbError::Io(_))
+    ));
+
+    let (got, slot) = open_header(&vfs, "/main.db", &hk, 4096).await.unwrap();
+    assert_eq!(got.seq, 1);
+    assert_eq!(slot, ActiveSlot::A);
 }

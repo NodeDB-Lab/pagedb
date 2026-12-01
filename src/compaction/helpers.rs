@@ -9,7 +9,6 @@ use crate::btree::BTree;
 use crate::catalog::codec::{Catalog, CatalogRowKind, SegmentMeta};
 use crate::errors::PagedbError;
 use crate::pager::anchor::HeaderCursor;
-use crate::pager::header::commit_header;
 use crate::pager::structural_header::MainDbHeaderFields;
 use crate::txn::db::{Db, WriterState, encode_free_list_root};
 use crate::txn::write::SegmentSideEffect;
@@ -230,15 +229,10 @@ pub(super) async fn replace_segment_compact<V: Vfs + Clone>(
     let hk_clone = { db.hk.read().clone() };
     let commit = CommitId(new_commit_id);
     let publish = db.arm_durable_publish(commit);
-    let new_slot = match commit_header(
-        &*db.vfs,
-        &db.main_db_path,
-        &hk_clone,
-        &fields,
-        header_cursor.slot,
-        db.page_size,
-    )
-    .await
+    let new_slot = match db
+        .pager
+        .commit_main_header(&hk_clone, &fields, header_cursor.slot)
+        .await
     {
         Ok(slot) => slot,
         Err(error) => return Err(publish.header_write_failed(error)),

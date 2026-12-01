@@ -11,6 +11,24 @@ use crate::pager::cache::FileKey;
 use crate::vfs::Vfs;
 use crate::vfs::types::OpenMode;
 
+/// Cached open file handle paired with its last durably synced byte length.
+pub(super) struct CachedFile<F> {
+    pub(super) file: F,
+    /// Largest file size known to have been durably synced (or observed before
+    /// any unsynced write through this handle). `None` until the first flush
+    /// through this handle queries `file.len()`.
+    pub(super) synced_len: Option<u64>,
+}
+
+impl<F> CachedFile<F> {
+    pub(super) fn new(file: F) -> Self {
+        Self {
+            file,
+            synced_len: None,
+        }
+    }
+}
+
 impl<V: Vfs> Pager<V> {
     /// Enable persistent writes after a frozen read-only handle transitions
     /// to Follower mode. Cached read-only file handles are discarded so later
@@ -59,14 +77,20 @@ impl<V: Vfs> Pager<V> {
     /// describes.
     pub(crate) async fn adopt_main_handle(&self, file: V::File) {
         let mut files = self.files.lock().await;
-        files.insert(FileKey::Main, Arc::new(AsyncMutex::new(file)));
+        files.insert(
+            FileKey::Main,
+            Arc::new(AsyncMutex::new(CachedFile::new(file))),
+        );
     }
 
     /// The cached handle for `file`, opening and caching one on a miss.
     ///
     /// An open that overlaps a handle invalidation can bind the replaced file.
     /// That handle is discarded and the open runs again.
-    pub(super) async fn open_file_handle(&self, file: FileKey) -> Result<Arc<AsyncMutex<V::File>>> {
+    pub(super) async fn open_file_handle(
+        &self,
+        file: FileKey,
+    ) -> Result<Arc<AsyncMutex<CachedFile<V::File>>>> {
         let path = match file {
             FileKey::Main => self.cfg.main_db_path.clone(),
             FileKey::ApplyJournal(id) => {
@@ -86,7 +110,9 @@ impl<V: Vfs> Pager<V> {
             } else {
                 OpenMode::CreateOrOpen
             };
-            let opened = Arc::new(AsyncMutex::new(self.vfs.open(&path, mode).await?));
+            let opened = Arc::new(AsyncMutex::new(CachedFile::new(
+                self.vfs.open(&path, mode).await?,
+            )));
             let mut files = self.files.lock().await;
             if self.handle_generation.load(AtomOrd::SeqCst) != generation {
                 continue;

@@ -2,7 +2,6 @@
 
 use crate::errors::PagedbError;
 use crate::pager::anchor::HeaderCursor;
-use crate::pager::header::commit_header;
 use crate::vfs::Vfs;
 use crate::{CommitId, Result};
 
@@ -81,15 +80,10 @@ impl<V: Vfs + Clone> Db<V> {
         let counter_anchor = self.pager.pending_anchor();
         let fields = self.state_header_fields(state, next_seq, counter_anchor)?;
         let hk = self.hk.read().clone();
-        let Ok(next_slot) = commit_header(
-            &*self.vfs,
-            &self.main_db_path,
-            &hk,
-            &fields,
-            header_cursor.slot,
-            self.page_size,
-        )
-        .await
+        let Ok(next_slot) = self
+            .pager
+            .commit_main_header(&hk, &fields, header_cursor.slot)
+            .await
         else {
             let commit = CommitId(state.latest_commit_id);
             self.poison(commit);

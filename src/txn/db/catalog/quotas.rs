@@ -7,7 +7,6 @@ use crate::btree::BTree;
 use crate::catalog::codec::{Catalog, RealmQuotas};
 use crate::errors::PagedbError;
 use crate::pager::anchor::HeaderCursor;
-use crate::pager::header::commit_header;
 use crate::vfs::Vfs;
 use crate::{RealmId, Result};
 
@@ -86,15 +85,10 @@ impl<V: Vfs + Clone> Db<V> {
         )?;
         let hk_clone = { self.hk.read().clone() };
         let publish = self.arm_durable_publish(crate::CommitId(state.latest_commit_id));
-        let new_slot = match commit_header(
-            &*self.vfs,
-            &self.main_db_path,
-            &hk_clone,
-            &fields,
-            header_cursor.slot,
-            self.page_size,
-        )
-        .await
+        let new_slot = match self
+            .pager
+            .commit_main_header(&hk_clone, &fields, header_cursor.slot)
+            .await
         {
             Ok(slot) => slot,
             Err(error) => return Err(publish.header_write_failed(error)),

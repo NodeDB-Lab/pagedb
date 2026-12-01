@@ -41,7 +41,6 @@
 
 use crate::errors::PagedbError;
 use crate::pager::anchor::HeaderCursor;
-use crate::pager::header::commit_header;
 use crate::vfs::Vfs;
 use crate::{CommitId, Result};
 use rustc_hash::FxHashSet;
@@ -131,15 +130,11 @@ impl<V: Vfs + Clone> WriteTxn<'_, V> {
         // Every earlier drop stays a plain abort.
         let db = self.db;
         let publish = db.arm_durable_publish(CommitId(new_commit_id));
-        let new_slot = match commit_header(
-            &*self.db.vfs,
-            &self.db.main_db_path,
-            &hk_clone,
-            &fields,
-            header_cursor.slot,
-            self.db.page_size,
-        )
-        .await
+        let new_slot = match self
+            .db
+            .pager
+            .commit_main_header(&hk_clone, &fields, header_cursor.slot)
+            .await
         {
             Ok(slot) => slot,
             Err(error) => return Err(publish.header_write_failed(error)),

@@ -138,8 +138,8 @@ enum Trigger {
     ReadOtherThan { path: String, except: u64 },
     /// Fails a read of `offset` before any byte is copied.
     FailReadAt { path: String, offset: u64 },
-    /// Fails an open in `OpenMode::ReadWrite` before the file opens. A header
-    /// write opens this way, and the pager's cached handle does not.
+    /// Fails an open in `OpenMode::ReadWrite` before the file opens. Cold-path
+    /// `commit_header` opens this way; live `Pager` commits reuse the cached handle.
     FailReadWriteOpen { path: String },
     /// Fails a write at `offset` before any byte lands.
     FailWriteAt { path: String, offset: u64 },
@@ -357,6 +357,20 @@ impl<F> GatedFile<F> {
             )
         })
     }
+
+    async fn prepare_sync(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.fail_next_sync) {
+            return Err(injected_fault());
+        }
+        let gate = take_gate(
+            &self.armed,
+            |trigger| matches!(trigger, Trigger::Sync { path } if *path == self.path),
+        );
+        if let Some(gate) = gate {
+            gate.park().await;
+        }
+        Ok(())
+    }
 }
 
 impl<I: Vfs> Vfs for Gated<I>
@@ -540,17 +554,13 @@ impl<F: VfsFile + Sync> VfsFile for GatedFile<F> {
     }
 
     async fn sync(&mut self) -> Result<()> {
-        if std::mem::take(&mut self.fail_next_sync) {
-            return Err(injected_fault());
-        }
-        let gate = take_gate(
-            &self.armed,
-            |trigger| matches!(trigger, Trigger::Sync { path } if *path == self.path),
-        );
-        if let Some(gate) = gate {
-            gate.park().await;
-        }
+        self.prepare_sync().await?;
         self.inner.sync().await
+    }
+
+    async fn sync_data(&mut self) -> Result<()> {
+        self.prepare_sync().await?;
+        self.inner.sync_data().await
     }
 
     async fn truncate(&mut self, len: u64) -> Result<()> {

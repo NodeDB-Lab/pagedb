@@ -64,7 +64,7 @@ impl<V: Vfs> Pager<V> {
         let mut page = vec![0u8; page_size];
         {
             let mut file = handle.lock().await;
-            read_exact_at(&mut *file, offset, &mut page).await?;
+            read_exact_at(&mut file.file, offset, &mut page).await?;
         }
         let unverifiable = || {
             PagedbError::corruption(CorruptionDetail::PageUnverifiable {

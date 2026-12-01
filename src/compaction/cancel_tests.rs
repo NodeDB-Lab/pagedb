@@ -237,7 +237,7 @@ async fn replace_segment_compact_with_a_failed_header_sync_poisons_the_handle() 
 async fn replace_segment_compact_with_a_failed_header_open_stays_a_plain_error() {
     let fixture = store_with_linked_segment().await;
     let db = &fixture.db;
-    fixture.vfs.fail_next_read_write_open(&db.main_db_path);
+    db.pager.fail_next_header_before_write();
 
     let outcome = {
         let mut state = db.writer.lock().await;

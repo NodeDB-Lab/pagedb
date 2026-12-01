@@ -8,7 +8,6 @@ use crate::crypto::SecretKey;
 use crate::errors::PagedbError;
 use crate::options::OpenOptions;
 use crate::pager::anchor::HeaderCursor;
-use crate::pager::header::commit_header;
 use crate::vfs::Vfs;
 use crate::{RealmId, Result};
 
@@ -158,15 +157,10 @@ impl<V: Vfs + Clone> Db<V> {
         let mut fields = self.state_header_fields(state, seq, counter_anchor)?;
         fields.restore_mode = mode;
         let hk = self.hk.read().clone();
-        let slot = commit_header(
-            &*self.vfs,
-            &self.main_db_path,
-            &hk,
-            &fields,
-            cursor.slot,
-            self.page_size,
-        )
-        .await?;
+        let slot = self
+            .pager
+            .commit_main_header(&hk, &fields, cursor.slot)
+            .await?;
         self.pager.note_header_written(HeaderCursor { slot, seq });
         self.pager.commit_anchor(counter_anchor)?;
         state.restore_mode = mode;

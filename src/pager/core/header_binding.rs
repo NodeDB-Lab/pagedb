@@ -1,13 +1,18 @@
 //! Live header binding and nonce anchor methods.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering as AtomOrd;
 
 use super::pager::Pager;
 use crate::Result;
+use crate::crypto::keys::DerivedKey;
 use crate::errors::PagedbError;
 #[cfg(test)]
 use crate::pager::anchor::AnchorTestFault;
-use crate::pager::anchor::{HeaderCursor, LiveHeader, refresh_anchor};
+use crate::pager::anchor::{HeaderCursor, LiveHeader, refresh_anchor_on};
+use crate::pager::cache::FileKey;
+use crate::pager::format::structural_header::MainDbHeaderFields;
+use crate::pager::header::{ActiveSlot, HeaderWriteError, commit_header_on};
 use crate::vfs::Vfs;
 
 impl<V: Vfs> Pager<V> {
@@ -102,6 +107,9 @@ impl<V: Vfs> Pager<V> {
     /// crash straight afterwards reopens at the same commit. See
     /// [`crate::pager::anchor`] for the full argument.
     pub(crate) async fn refresh_main_anchor(&self) -> Result<()> {
+        if self.read_only.load(AtomOrd::SeqCst) {
+            return Err(PagedbError::ReadOnly);
+        }
         let binding = {
             let live_header = self.live_header.lock();
             live_header
@@ -118,15 +126,11 @@ impl<V: Vfs> Pager<V> {
         // Clone out of the lock: a rekey may swap the header key, and no
         // `parking_lot` guard may cross the header write's awaits.
         let hk = hk_handle.read().clone();
-        let next = refresh_anchor(
-            &self.vfs,
-            &self.cfg.main_db_path,
-            &hk,
-            cursor,
-            anchor,
-            self.cfg.page_size,
-        )
-        .await?;
+        let file_handle = self.open_file_handle(FileKey::Main).await?;
+        let next = {
+            let mut guard = file_handle.lock().await;
+            refresh_anchor_on(&mut guard.file, &hk, cursor, anchor, self.cfg.page_size).await?
+        };
         #[cfg(test)]
         self.interrupt_anchor_if_requested(AnchorTestFault::RefreshAfterHeader)?;
         // Only now is the anchor durable, so only now may the generator issue
@@ -135,6 +139,43 @@ impl<V: Vfs> Pager<V> {
         self.main_nonce.lock().commit_anchor(anchor)?;
         self.note_header_written(next);
         Ok(())
+    }
+
+    /// Arm a one-shot failure right before writing the next live `main.db`
+    /// header (`HeaderWriteError::NotStarted`), modelling a pre-write error
+    /// where no byte can have reached storage.
+    #[cfg(test)]
+    pub(crate) fn fail_next_header_before_write(&self) {
+        self.fail_next_header_before_write
+            .store(true, AtomOrd::SeqCst);
+    }
+
+    /// Persist a new `main.db` A/B header through the pager's cached
+    /// `FileKey::Main` handle, avoiding per-commit `open()` calls.
+    pub(crate) async fn commit_main_header(
+        &self,
+        hk: &DerivedKey,
+        fields: &MainDbHeaderFields,
+        previous: ActiveSlot,
+    ) -> std::result::Result<ActiveSlot, HeaderWriteError> {
+        if self.read_only.load(AtomOrd::SeqCst) {
+            return Err(HeaderWriteError::NotStarted(PagedbError::ReadOnly));
+        }
+        #[cfg(test)]
+        if self
+            .fail_next_header_before_write
+            .swap(false, AtomOrd::SeqCst)
+        {
+            return Err(HeaderWriteError::NotStarted(PagedbError::Io(
+                std::io::Error::other("injected header pre-write fault"),
+            )));
+        }
+        let file_handle = self
+            .open_file_handle(FileKey::Main)
+            .await
+            .map_err(HeaderWriteError::NotStarted)?;
+        let mut guard = file_handle.lock().await;
+        commit_header_on(&mut guard.file, hk, fields, previous, self.cfg.page_size).await
     }
 
     /// Replace the main.db nonce generator with one recovered from a

@@ -272,7 +272,7 @@ impl<V: Vfs> Pager<V> {
                 // is not that condition, and retrying it would only mask a
                 // one-shot backend fault.
                 let mut f = file_handle.lock().await;
-                read_exact_at(&mut *f, page_offset, &mut buf).await?;
+                read_exact_at(&mut f.file, page_offset, &mut buf).await?;
             }
 
             // Extract the cipher_id and mk_epoch recorded in this specific page's

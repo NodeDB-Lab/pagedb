@@ -8,6 +8,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use super::birth::NO_SCOPE;
 use super::config::PagerConfig;
+use super::handles::CachedFile;
 use super::inner::PagerInner;
 use crate::Result;
 use crate::crypto::CipherId;
@@ -21,6 +22,9 @@ use crate::pager::anchor::LiveHeader;
 use crate::pager::cache::{FileKey, PageCache};
 use crate::txn::db::rekey::EpochKeyring;
 use crate::vfs::Vfs;
+
+pub(super) type SharedCachedFile<F> = Arc<AsyncMutex<CachedFile<F>>>;
+pub(super) type WeakCachedFile<F> = Weak<AsyncMutex<CachedFile<F>>>;
 
 /// The Pager. Owns one main.db handle plus N segment handles, both cache
 /// classes, the DEK LRU, and the main.db nonce generator.
@@ -41,14 +45,14 @@ pub struct Pager<V: Vfs> {
     pub(super) published_birth: AtomicU64,
     /// Birth of the open write scope, or `birth::NO_SCOPE`.
     pub(super) scoped_birth: AtomicU64,
-    pub(super) files: AsyncMutex<BTreeMap<FileKey, Arc<AsyncMutex<V::File>>>>,
+    pub(super) files: AsyncMutex<BTreeMap<FileKey, SharedCachedFile<V::File>>>,
     /// Counts how many times the cached file handles were invalidated. Bumped
     /// under the `files` lock. A handle or a main page fetched under an older
     /// value is never cached.
     pub(super) handle_generation: AtomicU64,
     /// Main handles closed by [`Pager::close_main_handle`]. A live entry is an
     /// in-flight read that can still read the file the handle opened.
-    pub(super) retired_main_handles: parking_lot::Mutex<Vec<Weak<AsyncMutex<V::File>>>>,
+    pub(super) retired_main_handles: parking_lot::Mutex<Vec<WeakCachedFile<V::File>>>,
     pub(super) dek_lru: parking_lot::Mutex<DekLru>,
     pub(super) main_nonce: parking_lot::Mutex<MainDbNonceGen>,
     /// Header key and A/B cursor for the live `main.db`, installed by the owning
@@ -68,6 +72,9 @@ pub struct Pager<V: Vfs> {
     /// [`AnchorTestFault`].
     #[cfg(test)]
     pub(super) anchor_test_fault: parking_lot::Mutex<Option<AnchorTestFault>>,
+    /// One-shot failure injected before writing the live `main.db` header.
+    #[cfg(test)]
+    pub(super) fail_next_header_before_write: AtomicBool,
 }
 
 impl<V: Vfs + Clone> Pager<V> {
@@ -123,6 +130,8 @@ impl<V: Vfs + Clone> Pager<V> {
             observer_retry_count: self.observer_retry_count,
             #[cfg(test)]
             anchor_test_fault: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            fail_next_header_before_write: AtomicBool::new(false),
             vfs: self.vfs.clone(),
             cfg,
         }
@@ -227,6 +236,8 @@ impl<V: Vfs> Pager<V> {
             observer_retry_count,
             #[cfg(test)]
             anchor_test_fault: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            fail_next_header_before_write: AtomicBool::new(false),
             vfs,
             cfg,
         })

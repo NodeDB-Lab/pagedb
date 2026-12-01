@@ -6,7 +6,6 @@ use crate::catalog::codec::{Catalog, RekeyIntent};
 use crate::crypto::DerivedKey;
 use crate::errors::PagedbError;
 use crate::pager::anchor::HeaderCursor;
-use crate::pager::header::commit_header;
 use crate::pager::structural_header::MainDbHeaderFields;
 use crate::vfs::Vfs;
 
@@ -185,15 +184,10 @@ impl<V: Vfs + Clone> Db<V> {
         let counter_anchor = fields.counter_anchor;
         let commit = crate::CommitId(state.latest_commit_id);
         let publish = self.arm_durable_publish(commit);
-        let slot = match commit_header(
-            &*self.vfs,
-            &self.main_db_path,
-            hk,
-            &fields,
-            header_cursor.slot,
-            self.page_size,
-        )
-        .await
+        let slot = match self
+            .pager
+            .commit_main_header(hk, &fields, header_cursor.slot)
+            .await
         {
             Ok(slot) => slot,
             Err(error) => return Err(publish.header_write_failed(error)),
