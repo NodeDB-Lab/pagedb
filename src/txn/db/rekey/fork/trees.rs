@@ -7,7 +7,6 @@ use crate::btree::BTree;
 use crate::catalog::codec::{Catalog, CatalogRowKind};
 use crate::errors::PagedbError;
 use crate::pager::anchor::HeaderCursor;
-use crate::pager::header::commit_header;
 use crate::txn::db::{Db, WriterState};
 use crate::vfs::Vfs;
 
@@ -185,15 +184,10 @@ async fn publish_fork_header<V: Vfs + Clone>(
     let counter_anchor = fork.pager.pending_anchor();
     let fields = fork.state_header_fields(&fork_state, seq, counter_anchor)?;
     let hk = fork.hk.read().clone();
-    let slot = commit_header(
-        &*fork.vfs,
-        &fork.main_db_path,
-        &hk,
-        &fields,
-        cursor.slot,
-        fork.page_size,
-    )
-    .await?;
+    let slot = fork
+        .pager
+        .commit_main_header(&hk, &fields, cursor.slot)
+        .await?;
     fork.pager.note_header_written(HeaderCursor { slot, seq });
     Ok(())
 }

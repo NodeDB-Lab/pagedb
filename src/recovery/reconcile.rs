@@ -12,8 +12,8 @@ use crate::segment::authenticated_metadata::{
     ExpectedSegmentPath, authenticate_segment_metadata, validate_expected_path,
 };
 use crate::segment::writer::{STAGING_DIR, staging_path};
-use crate::vfs::Vfs;
 use crate::vfs::types::OpenMode;
+use crate::vfs::{FileRemoval, Vfs, remove_file};
 use crate::{RealmId, Result};
 
 /// Catalog segment rows read per batch while reconciling them at open. A row is
@@ -22,31 +22,23 @@ use crate::{RealmId, Result};
 /// how many segments the store has linked.
 const SEGMENT_ROW_BATCH: usize = 256;
 
+/// Inputs that locate and authenticate the catalog segment rows at open.
+pub struct CatalogScan<'a, V: Vfs + Clone> {
+    pub vfs: &'a V,
+    pub pager: Arc<Pager<V>>,
+    pub db_realm_id: RealmId,
+    pub catalog_root_page_id: u64,
+    pub next_page_id: u64,
+    pub page_size: usize,
+    pub parent_file_id: [u8; 16],
+}
+
 /// Authenticate catalog-referenced segment files without mutating persistent
 /// state. Returns `Unsupported` when completing publication or orphan cleanup
 /// would be required.
-#[allow(clippy::too_many_arguments)]
-pub async fn verify_catalog<V: Vfs + Clone>(
-    vfs: &V,
-    pager: Arc<Pager<V>>,
-    db_realm_id: RealmId,
-    catalog_root_page_id: u64,
-    next_page_id: u64,
-    page_size: usize,
-    parent_file_id: [u8; 16],
-    _recovery_commit: u64,
-) -> Result<Vec<[u8; 16]>> {
-    let expected = verify_catalog_entries(
-        vfs,
-        pager,
-        db_realm_id,
-        catalog_root_page_id,
-        next_page_id,
-        page_size,
-        parent_file_id,
-        false,
-    )
-    .await?;
+pub async fn verify_catalog<V: Vfs + Clone>(scan: CatalogScan<'_, V>) -> Result<Vec<[u8; 16]>> {
+    let vfs = scan.vfs;
+    let expected = verify_catalog_entries(scan, false).await?;
     if has_orphans(vfs, &expected).await? {
         return Err(PagedbError::Unsupported);
     }
@@ -55,18 +47,22 @@ pub async fn verify_catalog<V: Vfs + Clone>(
 
 /// Authenticate catalog-referenced segment files, then complete only an
 /// authenticated staged publication and sweep catalog-unreferenced files.
-#[allow(clippy::too_many_arguments)]
 pub async fn repair_catalog<V: Vfs + Clone>(
-    vfs: &V,
-    pager: Arc<Pager<V>>,
-    db_realm_id: RealmId,
-    catalog_root_page_id: u64,
-    next_page_id: u64,
-    page_size: usize,
-    parent_file_id: [u8; 16],
+    scan: CatalogScan<'_, V>,
     recovery_commit: u64,
 ) -> Result<Vec<[u8; 16]>> {
-    let expected = verify_catalog_entries(
+    let vfs = scan.vfs;
+    let removal = scan.pager.file_removal();
+    let expected = verify_catalog_entries(scan, true).await?;
+    sweep_orphans(vfs, &expected, recovery_commit, removal).await?;
+    Ok(expected)
+}
+
+async fn verify_catalog_entries<V: Vfs + Clone>(
+    scan: CatalogScan<'_, V>,
+    repair: bool,
+) -> Result<Vec<[u8; 16]>> {
+    let CatalogScan {
         vfs,
         pager,
         db_realm_id,
@@ -74,24 +70,7 @@ pub async fn repair_catalog<V: Vfs + Clone>(
         next_page_id,
         page_size,
         parent_file_id,
-        true,
-    )
-    .await?;
-    sweep_orphans(vfs, &expected, recovery_commit).await?;
-    Ok(expected)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn verify_catalog_entries<V: Vfs + Clone>(
-    vfs: &V,
-    pager: Arc<Pager<V>>,
-    db_realm_id: RealmId,
-    catalog_root_page_id: u64,
-    next_page_id: u64,
-    page_size: usize,
-    parent_file_id: [u8; 16],
-    repair: bool,
-) -> Result<Vec<[u8; 16]>> {
+    } = scan;
     if catalog_root_page_id == 0 {
         return Ok(Vec::new());
     }
@@ -268,7 +247,14 @@ async fn has_orphans<V: Vfs>(vfs: &V, expected: &[[u8; 16]]) -> Result<bool> {
     Ok(false)
 }
 
-async fn sweep_orphans<V: Vfs>(vfs: &V, expected: &[[u8; 16]], recovery_commit: u64) -> Result<()> {
+/// Park live orphans as tombstones and remove staged orphans as `removal`
+/// selects. A staged orphan holds sealed pages that no catalog row names.
+async fn sweep_orphans<V: Vfs>(
+    vfs: &V,
+    expected: &[[u8; 16]],
+    recovery_commit: u64,
+    removal: FileRemoval,
+) -> Result<()> {
     let expected_ids: BTreeSet<[u8; 16]> = expected.iter().copied().collect();
     vfs.mkdir_all("seg/.tombstone").await?;
     let live_entries = vfs.list_dir("seg").await?;
@@ -291,7 +277,7 @@ async fn sweep_orphans<V: Vfs>(vfs: &V, expected: &[[u8; 16]], recovery_commit: 
             continue;
         };
         if !expected_ids.contains(&id) {
-            vfs.remove(&format!("{STAGING_DIR}/{name}")).await?;
+            remove_file(vfs, &format!("{STAGING_DIR}/{name}"), removal).await?;
         }
     }
     vfs.sync_dir("seg").await?;
@@ -311,10 +297,10 @@ mod tests {
     use crate::pager::core::PagerConfig;
     use crate::vfs::memory::MemVfs;
     use crate::vfs::types::OpenMode;
-    use crate::vfs::{Vfs, VfsFile};
+    use crate::vfs::{FileRemoval, Vfs, VfsFile};
     use crate::{RealmId, btree::BTree};
 
-    use super::{repair_catalog, sweep_orphans};
+    use super::{CatalogScan, repair_catalog, sweep_orphans};
 
     fn segment_id(value: u64) -> [u8; 16] {
         let mut id = [0; 16];
@@ -371,13 +357,15 @@ mod tests {
         drop(marker_file);
 
         let error = repair_catalog(
-            &vfs,
-            pager,
-            realm,
-            tree.root_page_id(),
-            tree.next_page_id(),
-            PAGE_SIZE,
-            parent_file_id,
+            CatalogScan {
+                vfs: &vfs,
+                pager,
+                db_realm_id: realm,
+                catalog_root_page_id: tree.root_page_id(),
+                next_page_id: tree.next_page_id(),
+                page_size: PAGE_SIZE,
+                parent_file_id,
+            },
             1,
         )
         .await
@@ -426,7 +414,9 @@ mod tests {
             .unwrap();
         staged_file.write_at(0, b"orphan").await.unwrap();
 
-        sweep_orphans(&vfs, &expected, 77).await.unwrap();
+        sweep_orphans(&vfs, &expected, 77, FileRemoval::Unlink)
+            .await
+            .unwrap();
 
         for id in expected.iter().take(8) {
             let path = crate::segment::writer::live_path(id);

@@ -1,6 +1,7 @@
 //! Reader registration, snapshot publication, stall-policy evaluation, and
 //! historical (`begin_read_at`) reads.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::btree::BTree;
@@ -10,7 +11,7 @@ use crate::{CommitId, Result};
 
 use super::super::mode::DbMode;
 use super::super::policy::ReaderStallPolicy;
-use super::super::read::ReadTxn;
+use super::super::read::{DbRef, OwnedReadTxn, ReadTxn};
 use super::super::write::WriteTxn;
 use super::DbModeCapabilities;
 use super::catalog::history_policy::history_rows_abandoned;
@@ -19,22 +20,11 @@ use super::core::{Db, ReaderSnapshot, TrackedReader, WriterState, decode_commit_
 impl<V: Vfs + Clone> Db<V> {
     /// Open a read transaction pinned to the current published root. Reader
     /// tracking is local to this `Db` handle and never mutates durable state.
-    #[allow(clippy::unused_async)] // async signature preserved for API stability
     pub async fn begin_read(&self) -> Result<ReadTxn<'_, V>> {
-        self.ensure_usable()?;
-        let _admission = self.visibility_gate.read().await;
-        // A holder of the write side can poison the handle while this call waits.
-        self.ensure_usable()?;
-        let snap = *self.snapshot.read();
-        #[cfg(test)]
-        self.pause_after_snapshot_selection().await;
-        Ok(self.register_read(
-            CommitId(snap.commit_id),
-            snap.root_page_id,
-            snap.next_page_id,
-            snap.catalog_root_page_id,
-            false,
-        ))
+        let (read, ()) = self
+            .admit_current(DbRef::Borrowed(self), false, |_| ())
+            .await?;
+        Ok(read)
     }
 
     /// Like [`Self::begin_read`] but marks the reader as non-abortable. The
@@ -44,30 +34,93 @@ impl<V: Vfs + Clone> Db<V> {
     ///
     /// Use this for long-running operations (e.g. snapshot export) that must
     /// not be interrupted mid-stream.
-    #[allow(clippy::unused_async)] // async signature preserved for API stability
     pub async fn begin_read_non_abortable(&self) -> Result<ReadTxn<'_, V>> {
+        let (read, ()) = self
+            .admit_current(DbRef::Borrowed(self), true, |_| ())
+            .await?;
+        Ok(read)
+    }
+
+    /// Open a read transaction that holds a share of this `Db`.
+    ///
+    /// The handle borrows nothing, so it can move into a spawned task.
+    /// `non_abortable` has the meaning of [`Self::begin_read_non_abortable`].
+    pub async fn begin_read_owned(self: &Arc<Self>, non_abortable: bool) -> Result<OwnedReadTxn<V>>
+    where
+        V: 'static,
+    {
+        let (read, ()) = self.begin_read_owned_with(non_abortable, |_| ()).await?;
+        Ok(read)
+    }
+
+    /// Like [`Self::begin_read_owned`], and runs `under_gate` inside reader admission.
+    ///
+    /// `under_gate` receives the pinned commit. It runs after the reader registers.
+    /// Admission stays closed to commit publication until it returns.
+    /// State that publication changes is therefore at the pinned commit inside it.
+    ///
+    /// Every commit waits at publication while `under_gate` runs, so keep it short.
+    /// It must not wait on this `Db`'s writer or admission gate, or it deadlocks.
+    /// A panic in it drops the reader, which unregisters.
+    pub async fn begin_read_owned_with<T>(
+        self: &Arc<Self>,
+        non_abortable: bool,
+        under_gate: impl FnOnce(CommitId) -> T,
+    ) -> Result<(OwnedReadTxn<V>, T)>
+    where
+        V: 'static,
+    {
+        self.admit_current(DbRef::Owned(Arc::clone(self)), non_abortable, under_gate)
+            .await
+    }
+
+    /// Admit one reader at the current published snapshot.
+    ///
+    /// `db` must refer to `self`. The snapshot read, the registration, and
+    /// `under_gate` all run under the admission guard. A destructive writer
+    /// cannot decide reader-pin eligibility between them. No commit publishes
+    /// between them.
+    async fn admit_current<'r, T>(
+        &self,
+        db: DbRef<'r, V>,
+        non_abortable: bool,
+        under_gate: impl FnOnce(CommitId) -> T,
+    ) -> Result<(ReadTxn<'r, V>, T)> {
         self.ensure_usable()?;
-        let _admission = self.visibility_gate.read().await;
+        let admission = self.visibility_gate.read().await;
         // A holder of the write side can poison the handle while this call waits.
         self.ensure_usable()?;
-        // The snapshot and registration remain under the admission gate, so a
-        // destructive writer cannot decide reader-pin eligibility between them.
         let snap = *self.snapshot.read();
         #[cfg(test)]
         self.pause_after_snapshot_selection().await;
-        Ok(self.register_read(
-            CommitId(snap.commit_id),
+        let commit = CommitId(snap.commit_id);
+        let entry_id = self.register_entry(
+            commit,
             snap.root_page_id,
             snap.next_page_id,
             snap.catalog_root_page_id,
-            true,
-        ))
+            non_abortable,
+        );
+        // Built before `under_gate` runs, so a panic there unregisters the entry.
+        let read = ReadTxn::new(
+            db,
+            commit,
+            snap.root_page_id,
+            snap.next_page_id,
+            snap.catalog_root_page_id,
+            entry_id,
+        );
+        let value = under_gate(commit);
+        drop(admission);
+        Ok((read, value))
     }
 
     /// Publish a new reader-visible snapshot. Called by writer commit paths
     /// after `state` has been mutated to reflect a freshly durable commit.
     /// Cheap (a single `parking_lot::RwLock` write, no async).
     pub(crate) fn publish_snapshot(&self, state: &WriterState) {
+        // A write outside a birth scope records the latest published commit.
+        self.pager.note_published_commit(state.latest_commit_id);
         *self.snapshot.write() = ReaderSnapshot {
             commit_id: state.latest_commit_id,
             root_page_id: state.root_page_id,
@@ -113,9 +166,8 @@ impl<V: Vfs + Clone> Db<V> {
         Ok((hold, snapshot))
     }
 
-    /// Register a reader with a snapshot pin. Stores the reader in the
-    /// tracked-readers table and returns a `ReadTxn` carrying the unique
-    /// `entry_id` used to unregister on drop.
+    /// Register a reader with a snapshot pin and return a borrowed `ReadTxn`
+    /// carrying the unique `entry_id` used to unregister on drop.
     pub(crate) fn register_read(
         &self,
         commit_id: CommitId,
@@ -124,6 +176,33 @@ impl<V: Vfs + Clone> Db<V> {
         catalog_root_page_id: u64,
         non_abortable: bool,
     ) -> ReadTxn<'_, V> {
+        let entry_id = self.register_entry(
+            commit_id,
+            root_page_id,
+            next_page_id,
+            catalog_root_page_id,
+            non_abortable,
+        );
+        ReadTxn::new(
+            DbRef::Borrowed(self),
+            commit_id,
+            root_page_id,
+            next_page_id,
+            catalog_root_page_id,
+            entry_id,
+        )
+    }
+
+    /// Store one reader in the tracked-readers table and return its unique
+    /// `entry_id`. The caller wraps the id in a `ReadTxn` at once.
+    fn register_entry(
+        &self,
+        commit_id: CommitId,
+        root_page_id: u64,
+        next_page_id: u64,
+        catalog_root_page_id: u64,
+        non_abortable: bool,
+    ) -> u64 {
         let entry_id = self.reader_seq.fetch_add(1, Ordering::Relaxed);
         // Read the clock before taking the lock: on wasm32 it is a JS call.
         let began_at = crate::clock::Instant::now();
@@ -140,24 +219,15 @@ impl<V: Vfs + Clone> Db<V> {
         drop(readers);
         #[cfg(test)]
         self.notify_reader_registered();
-        ReadTxn::new(
-            self,
-            commit_id,
-            root_page_id,
-            next_page_id,
-            catalog_root_page_id,
-            entry_id,
-        )
+        entry_id
     }
 
-    /// Commit id below which free-list entries are recyclable: the older of the
-    /// oldest live-reader pin and the oldest retained commit-history root.
-    /// Same derivation the write path uses at `begin`.
-    pub(in crate::txn::db) async fn reclamation_floor(&self, state: &WriterState) -> Result<u64> {
-        let min_reader = {
-            let readers = self.tracked_readers.lock();
-            readers.iter().map(|reader| reader.commit_id.0).min()
-        };
+    /// Commit id below which free-list entries are recyclable: the oldest of
+    /// the reader pins and the oldest retained commit-history root. The pins
+    /// cover this handle's readers and the reader table's live slots. Same
+    /// derivation the write path uses at `begin`.
+    pub(crate) async fn reclamation_floor(&self, state: &WriterState) -> Result<u64> {
+        let min_reader = self.oldest_store_pin().await?;
         let history_bound = self.history_reclamation_bound(state).await?;
         Ok(min_reader
             .unwrap_or(u64::MAX)
@@ -175,8 +245,12 @@ impl<V: Vfs + Clone> Db<V> {
             }
             readers.is_empty()
         };
-        if readers_drained && let Err(error) = self.drain_pending_key_retirements() {
-            tracing::error!(error = %error, "deferred rekey source retirement failed");
+        if readers_drained {
+            // Wakes a quiescent compaction waiting for the last reader.
+            self.readers_drained.notify_waiters();
+            if let Err(error) = self.drain_pending_key_retirements() {
+                tracing::error!(error = %error, "deferred rekey source retirement failed");
+            }
         }
     }
 
@@ -291,7 +365,26 @@ impl<V: Vfs + Clone> Db<V> {
     /// this serves the latest commit only. Rows a store's header proves went
     /// unmaintained are gone under every policy. Each other commit then returns
     /// [`PagedbError::CommitGone`] with the latest commit as `oldest_available`.
+    ///
+    /// Every page the reader reaches checks its birth against `commit`. A page
+    /// a later commit wrote returns [`PagedbError::PageNewerThanSnapshot`].
     pub async fn begin_read_at(&self, commit: CommitId) -> Result<ReadTxn<'_, V>> {
+        match self.admit_at(commit).await {
+            // A commit in flight recycles pages of the published history index
+            // before it publishes the index that replaces them. Wait for that
+            // commit, then look again. Only a writer handle runs such commits.
+            Err(PagedbError::PageNewerThanSnapshot { .. })
+                if self.mode.open_capabilities().scans_reader_table() =>
+            {
+                drop(self.writer.lock().await);
+                self.admit_at(commit).await
+            }
+            outcome => outcome,
+        }
+    }
+
+    /// One admission attempt for [`Self::begin_read_at`].
+    async fn admit_at(&self, commit: CommitId) -> Result<ReadTxn<'_, V>> {
         self.ensure_usable()?;
         let _admission = self.visibility_gate.read().await;
         // A holder of the write side can poison the handle while this call waits.
@@ -326,12 +419,15 @@ impl<V: Vfs + Clone> Db<V> {
             });
         }
 
-        let tree = BTree::open(
+        // The index is read as of the published snapshot. The rows' own trees
+        // are read under each row's commit, through the `ReadTxn`.
+        let tree = BTree::open_snapshot(
             self.pager.clone(),
             self.realm_id,
             history_root,
             history_next,
             self.page_size,
+            CommitId(latest_commit_id),
         );
 
         let key = commit.0.to_be_bytes().to_vec();

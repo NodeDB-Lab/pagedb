@@ -3,11 +3,16 @@
 
 mod apply_journal;
 mod catalog;
+mod commit_meta;
 mod core;
 mod free_fold;
 mod gc;
 mod guards;
+mod handle_state;
+mod header_fields;
 mod history_carry;
+mod image_wipe;
+mod key_retirement;
 // Serves the native-only incremental-snapshot apply path: its sole caller is
 // `snapshot` (wasm-gated below) and it imports `SnapshotManifest` from the
 // wasm-gated `crate::snapshot::export`. Gate it the same way so the wasm build
@@ -18,15 +23,20 @@ mod misc;
 mod open;
 mod pending;
 mod reader;
+mod reader_pins;
+pub(crate) mod reader_table;
 // Serves the native-only incremental-snapshot apply path, like
 // `manifest_validation` above; gate it the same way.
 #[cfg(not(target_arch = "wasm32"))]
 mod reclaim;
 pub(crate) mod rekey;
 mod restore_mode;
+mod secure_delete;
 mod segment;
 #[cfg(not(target_arch = "wasm32"))]
 mod snapshot;
+#[cfg(test)]
+mod test_hooks;
 #[cfg(test)]
 mod tests;
 mod util;

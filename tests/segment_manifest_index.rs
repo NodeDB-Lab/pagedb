@@ -174,8 +174,8 @@ async fn multi_page_extent_round_trip() {
 async fn index_spans_multiple_pages() {
     let db = fresh_db().await;
 
-    // With PAGE=4096 and ENVELOPE_OVERHEAD=40, body = 4056 bytes.
-    // Each index entry = 32 bytes, so entries_per_page = 4056 / 32 = 126.
+    // With PAGE=4096 and ENVELOPE_OVERHEAD=48, body = 4048 bytes.
+    // Each index entry = 32 bytes, so entries_per_page = 4048 / 32 = 126.
     // Writing 300 extents forces ceil(300/126) = 3 index pages.
     const NUM_EXTENTS: usize = 300;
 

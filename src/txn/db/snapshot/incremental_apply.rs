@@ -88,7 +88,7 @@ impl<V: Vfs + Clone> Db<V> {
         // A scratch left behind by an interrupted apply describes a state no
         // durable header names. It is never resumed, only rebuilt: its base may
         // predate the commit this attempt is starting from.
-        discard_staged_image(&*self.vfs, &staged_image).await;
+        discard_staged_image(&*self.vfs, &staged_image, self.pager.file_removal()).await;
 
         let outcome = self
             .stage_and_swap_incremental(src_path, &staged_image)
@@ -118,6 +118,6 @@ impl<V: Vfs + Clone> Db<V> {
         // Deliberate discard: a cache fault stays latched and the next operation
         // reports it. The caller returns the original error.
         let _ = self.pager.reset_main_pages();
-        discard_staged_image(&*self.vfs, staged_image).await;
+        discard_staged_image(&*self.vfs, staged_image, self.pager.file_removal()).await;
     }
 }

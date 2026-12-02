@@ -21,9 +21,9 @@ use crate::pager::anchor::HeaderCursor;
 use crate::pager::header::{ActiveSlot, commit_header};
 use crate::txn::db::{Db, WriterState};
 use crate::vfs::types::OpenMode;
-use crate::vfs::{Vfs, VfsFile};
+use crate::vfs::{Vfs, VfsFile, remove_file_if_present};
 
-use super::helpers::{make_header_fields, stream_dense_tree};
+use super::helpers::{HeaderFieldsParams, make_header_fields, stream_dense_tree};
 
 /// Pages 0-3 of a `main.db` are the A/B headers and their spare slots; data
 /// pages start above them, so a compacted image does too.
@@ -67,17 +67,31 @@ pub(super) async fn atomic_dense_repack<V: Vfs + Clone>(
     visibility: &tokio::sync::RwLockWriteGuard<'_, ()>,
 ) -> Result<RepackOutcome> {
     let scratch = scratch_path(db);
+    let removal = db.pager.file_removal();
     // Remove any leftover scratch from an earlier interrupted compaction.
-    db.vfs.remove(&scratch).await.ok();
+    if let Err(error) = remove_file_if_present(&*db.vfs, &scratch, removal).await {
+        tracing::warn!(%error, "a leftover compaction scratch stayed");
+    }
+    // The rename below releases the old file. Secure delete names it first.
+    let wipe = db.stage_replaced_image_wipe().await?;
 
     // Compacted pages sit in the cache under source page ids. They must not
     // answer a source read, and a dirty one must not reach the live file.
     let unpublished = db.discard_unpublished_pages_on_drop();
+    // Every compacted page records the commit the swap publishes. The pass
+    // declines while a reader is registered, so no reader of this handle holds
+    // an older commit over the compacted image.
+    let _births = db
+        .pager
+        .birth_scope(state.latest_commit_id.saturating_add(1));
     match build_scratch(db, state, &scratch).await {
         Ok(pending) => {
             let outcome = commit_swap(db, state, visibility, &scratch, pending).await;
             // The swap either reset the cache itself or poisoned the handle.
             unpublished.disarm();
+            if outcome.is_ok() {
+                db.finish_replaced_image_wipe(wipe).await;
+            }
             outcome
         }
         Err(e) => {
@@ -85,7 +99,10 @@ pub(super) async fn atomic_dense_repack<V: Vfs + Clone>(
             // once the cache drops the compacted pages. The caller receives the
             // original error.
             drop(unpublished);
-            db.vfs.remove(&scratch).await.ok();
+            db.discard_staged_image_wipe(wipe).await;
+            if let Err(error) = remove_file_if_present(&*db.vfs, &scratch, removal).await {
+                tracing::warn!(%error, "compaction scratch stayed; the next open removes it");
+            }
             Err(e)
         }
     }
@@ -184,13 +201,15 @@ pub(super) async fn build_scratch<V: Vfs + Clone>(
     let fields = make_header_fields(
         db,
         state,
-        new_commit_id,
-        new_seq,
-        counter_anchor,
-        new_root,
-        new_cat_root,
-        new_next,
-        0,
+        &HeaderFieldsParams {
+            new_commit_id,
+            new_seq,
+            counter_anchor,
+            new_root,
+            new_cat_root,
+            new_next,
+            free_list_root_page_id: 0,
+        },
     );
     let hk_clone = { db.hk.read().clone() };
     commit_header(
@@ -272,7 +291,7 @@ async fn commit_swap<V: Vfs + Clone>(
         return Err(crate::errors::PagedbError::durably_committed_but_unpublished(commit));
     }
     let _ = db
-        .finish_durable_commit_visible(visibility, state, commit, pending.counter_anchor, &[])
+        .finish_durable_commit_visible(visibility, state, commit, pending.counter_anchor, &[], None)
         .await?;
     publish.disarm();
 

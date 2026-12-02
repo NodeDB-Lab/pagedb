@@ -98,6 +98,20 @@ impl TokioFile {
     fn shared(&self) -> (Arc<std::fs::File>, Arc<Mutex<()>>) {
         (Arc::clone(&self.file), Arc::clone(&self.cursor))
     }
+
+    async fn sync_file(&mut self, data_only: bool) -> Result<()> {
+        let turn = self.order.enter().await;
+        let file = Arc::clone(&self.file);
+        offload(move || {
+            let _turn = turn;
+            if data_only {
+                file.sync_data().map_err(PagedbError::Io)
+            } else {
+                file.sync_all().map_err(PagedbError::Io)
+            }
+        })
+        .await
+    }
 }
 
 /// Seek and read until `buf` is full or the file ends. Returns the bytes read.
@@ -221,6 +235,12 @@ impl Vfs for TokioVfs {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(PagedbError::Io(e)),
         }
+    }
+
+    async fn hard_link(&self, from: &str, to: &str) -> Result<()> {
+        let f = self.resolve(from)?;
+        let t = self.resolve(to)?;
+        fs::hard_link(&f, &t).await.map_err(PagedbError::Io)
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
@@ -410,13 +430,11 @@ impl VfsFile for TokioFile {
     }
 
     async fn sync(&mut self) -> Result<()> {
-        let turn = self.order.enter().await;
-        let file = Arc::clone(&self.file);
-        offload(move || {
-            let _turn = turn;
-            file.sync_all().map_err(PagedbError::Io)
-        })
-        .await
+        self.sync_file(false).await
+    }
+
+    async fn sync_data(&mut self) -> Result<()> {
+        self.sync_file(true).await
     }
 
     async fn truncate(&mut self, len: u64) -> Result<()> {

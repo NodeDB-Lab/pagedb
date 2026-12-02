@@ -24,7 +24,7 @@ use super::super::super::policy::ReaderStallPolicy;
 use super::super::core::{Db, ReaderSnapshot, WriterState};
 use super::super::util::page_size_log2;
 #[cfg(test)]
-use super::modes::acquire_interlocking_mode_lock;
+use super::sentinels::acquire_interlocking_mode_lock;
 
 struct FreshDbState<V: Vfs + Clone> {
     pager: Pager<V>,
@@ -96,6 +96,7 @@ impl<V: Vfs + Clone> Db<V> {
             apply_gate: AsyncMutex::new(()),
             visibility_gate: tokio::sync::RwLock::new(()),
             tracked_readers: parking_lot::Mutex::new(Vec::new()),
+            readers_drained: tokio::sync::Notify::new(),
             reader_seq: AtomicU64::new(0),
             stall_policy: parking_lot::Mutex::new(ReaderStallPolicy::default()),
             cipher_id,
@@ -138,6 +139,8 @@ impl<V: Vfs + Clone> Db<V> {
             poisoned_commit: parking_lot::Mutex::new(None),
             free_page_cache: Arc::new(parking_lot::Mutex::new(Vec::new())),
             free_page_consumed: crate::btree::ConsumedPages::new(),
+            // `open_with_mode` joins the reader table once the mode is known.
+            reader_table: crate::txn::db::reader_table::ReaderTableRole::Detached,
             #[cfg(test)]
             visibility_test_hook: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -225,6 +228,7 @@ impl<V: Vfs + Clone> Db<V> {
         .await?;
         db.sentinel_locks = locks;
         db.lock_required = true;
+        db.join_reader_table_as_writer().await?;
         Ok(db)
     }
 
@@ -313,6 +317,7 @@ impl<V: Vfs + Clone> Db<V> {
             dek_lru_capacity: 256,
             observer_retry_count: 0,
             metrics_enabled: options.metrics_enabled,
+            secure_delete: options.secure_delete,
         };
         let vfs_arc = Arc::new(vfs);
         let vfs_for_pager = V::clone(&*vfs_arc);

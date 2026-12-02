@@ -156,11 +156,11 @@ impl<V: Vfs> Pager<V> {
             FlushDest::Live | FlushDest::Path(_) => self.active_epoch.load(AtomOrd::SeqCst),
         };
 
-        // Serial gather: snapshot each dirty page's plaintext + kind under the
-        // cache lock. Cheap memcpy; no AEAD work happens here. The gathered
+        // Serial gather: snapshot each dirty page's plaintext, kind, and birth
+        // under the cache lock. Cheap memcpy; no AEAD work happens here. The gathered
         // `Arc<Page>` is retained per pid so the dirty-clear below can detect
         // pages replaced by a concurrent writer during the (slow) seal+write.
-        let mut prepared: Vec<(u64, PageKind, Vec<u8>)> = Vec::with_capacity(dirty_ids.len());
+        let mut prepared: Vec<(u64, PageKind, u64, Vec<u8>)> = Vec::with_capacity(dirty_ids.len());
         let mut gathered: Vec<(u64, Arc<Page>)> = Vec::with_capacity(dirty_ids.len());
         for pid in &dirty_ids {
             let page = self
@@ -183,13 +183,13 @@ impl<V: Vfs> Pager<V> {
             let plain = body(&page.bytes);
             wire[HEADER_LEN..HEADER_LEN + plain.len()].copy_from_slice(plain);
             tracing::trace!(page_id = *pid, ?kind, ?file, "flush: writing page");
-            prepared.push((*pid, kind, wire));
+            prepared.push((*pid, kind, page.birth, wire));
         }
 
         // Validate every physical offset before consuming any nonce.
         let offsets: Vec<u64> = prepared
             .iter()
-            .map(|(pid, _, _)| {
+            .map(|(pid, _, _, _)| {
                 pid.checked_mul(page_size_u64)
                     .ok_or_else(|| PagedbError::arithmetic_overflow("page write offset"))
             })
@@ -270,12 +270,12 @@ impl<V: Vfs> Pager<V> {
         };
 
         // Parallel AEAD seal across all dirty pages. Each (`wire`, `nonce`,
-        // `kind`, `page_id`) tuple is independent — no shared mutable state.
+        // `kind`, `birth`, `page_id`) tuple is independent — no shared mutable state.
         // The cipher and `flush_epoch` are shared by reference.
         prepared
             .par_iter_mut()
             .zip(nonces.par_iter())
-            .try_for_each(|((pid, kind, wire), nonce)| -> Result<()> {
+            .try_for_each(|((pid, kind, birth, wire), nonce)| -> Result<()> {
                 let aad = Aad::from_fields(AadFields {
                     cipher_id: cipher_id.as_byte(),
                     page_kind: kind.as_byte(),
@@ -283,13 +283,21 @@ impl<V: Vfs> Pager<V> {
                     page_id: *pid,
                     realm_id,
                     segment_id,
+                    birth: *birth,
                 });
                 seal_data_page(wire, *kind, 0, flush_epoch, nonce, &aad, cipher)
             })?;
 
         // Issue physical-id-order vectored writes.
         let mut reqs: Vec<WriteReq<'_>> = Vec::with_capacity(prepared.len());
-        for ((_, _kind, wire), offset) in prepared.iter().zip(offsets) {
+        let mut max_end = 0u64;
+        for ((_, _kind, _birth, wire), offset) in prepared.iter().zip(offsets) {
+            let len = u64::try_from(wire.len())
+                .map_err(|_| PagedbError::arithmetic_overflow("flush write length"))?;
+            let end = offset
+                .checked_add(len)
+                .ok_or_else(|| PagedbError::arithmetic_overflow("flush write end offset"))?;
+            max_end = max_end.max(end);
             reqs.push(WriteReq { offset, buf: wire });
         }
         let alternate_path = match dest {
@@ -301,13 +309,21 @@ impl<V: Vfs> Pager<V> {
             // Alternate destination (compaction's compacted copy, a rekey's
             // rebuild image): open it directly, never via the cached main handle.
             let mut f = self.vfs.open(path, OpenMode::CreateOrOpen).await?;
-            f.write_at_vectored(&reqs).await?;
-            f.sync().await?;
+            let prev_len = f.len().await?;
+            let _ = write_and_sync(&mut f, &reqs, max_end, prev_len).await?;
         } else {
             let file_handle = self.open_file_handle(file).await?;
-            let mut f = file_handle.lock().await;
-            f.write_at_vectored(&reqs).await?;
-            f.sync().await?;
+            let mut guard = file_handle.lock().await;
+            let prev_len = if let Some(len) = guard.synced_len {
+                len
+            } else {
+                let len = guard.file.len().await?;
+                guard.synced_len = Some(len);
+                len
+            };
+            if write_and_sync(&mut guard.file, &reqs, max_end, prev_len).await? {
+                guard.synced_len = Some(max_end);
+            }
         }
         crate::diag::flushed(page_size_u64.saturating_mul(reqs.len() as u64));
 
@@ -355,4 +371,23 @@ fn derive_kind_for_flush(file: FileKey) -> PageKind {
         FileKey::Main => PageKind::BTreeLeaf,
         FileKey::ApplyJournal(_) => PageKind::ApplyJournal,
     }
+}
+
+/// Write `reqs` and sync durably: full `sync` when the batch extends past
+/// `prev_synced_len` so the new file length is durable, or `sync_data` when
+/// overwriting within the already-synced length.
+async fn write_and_sync<F: VfsFile + ?Sized>(
+    file: &mut F,
+    reqs: &[WriteReq<'_>],
+    max_end: u64,
+    prev_synced_len: u64,
+) -> Result<bool> {
+    let extended = max_end > prev_synced_len;
+    file.write_at_vectored(reqs).await?;
+    if extended {
+        file.sync().await?;
+    } else {
+        file.sync_data().await?;
+    }
+    Ok(extended)
 }

@@ -8,3 +8,4 @@ mod freelist_chain;
 mod generated_freelist_chain;
 mod generated_page_envelopes;
 mod header;
+mod sync_io;

@@ -176,34 +176,35 @@ impl<V: Vfs> BTree<V> {
     }
 
     /// Collect at most `limit` keys in `[start, end)`, ascending.
+    /// `None` leaves a bound open. Empty or inverted ranges return no keys.
     ///
-    /// Keys only: a range delete never needs the values, and resolving them
-    /// would pull whole overflow chains into memory to discard them. Bounded so
-    /// the caller holds a chunk rather than the entire range.
+    /// Shared by bounded key reads and range deletion. Neither resolves values
+    /// or reads their overflow chains. The caller holds one bounded chunk.
     ///
-    /// Cross-checks each leaf's `right_sibling` against the parent-mediated
-    /// successor and rejects a disagreement, so a range delete never walks a
-    /// tree whose two orderings have diverged.
-    pub(super) async fn collect_keys_batch_in_range(
+    /// The walk is parent-mediated, like every other scan. It never reads a
+    /// leaf's persisted sibling links: no write path keeps them current.
+    pub(crate) async fn collect_keys_batch_in_range(
         &self,
-        start: &[u8],
-        end: &[u8],
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
         limit: usize,
     ) -> Result<Vec<Vec<u8>>> {
-        if self.root_page_id == 0 || limit == 0 {
+        let start = start.unwrap_or_default();
+        if self.root_page_id == 0 || limit == 0 || end.is_some_and(|end| start >= end) {
             return Ok(Vec::new());
         }
-        // Parent paths are authoritative for fresh same-session split leaves;
-        // their sibling links remain zero until flush.
         let mut path = self.path_to_leaf_for_key(start).await?;
-        let mut seen_leaves = SeenPageIds::new("leaf_siblings");
+        let mut seen_leaves = scan_guard();
         let mut out: Vec<Vec<u8>> = Vec::with_capacity(limit.min(SCAN_PREALLOC_CAP));
         loop {
-            let leaf_page_id = *path.last().expect("non-empty path");
+            let leaf_page_id = path
+                .last()
+                .copied()
+                .ok_or_else(|| PagedbError::node_body_malformed("scan_keys.navigation_path"))?;
             seen_leaves.insert(leaf_page_id)?;
             let leaf = self.read_leaf(leaf_page_id).await?;
             for (k, _) in &leaf.records {
-                if k.as_slice() >= end {
+                if end.is_some_and(|end| k.as_slice() >= end) {
                     return Ok(out);
                 }
                 if k.as_slice() >= start {
@@ -213,22 +214,9 @@ impl<V: Vfs> BTree<V> {
                     }
                 }
             }
-            let next_path = self.next_leaf_after(&path).await?;
-            match (leaf.right_sibling, next_path) {
-                (0, Some(parent_next)) => path = parent_next,
-                (0, None) => return Ok(out),
-                (right_sibling, Some(parent_next))
-                    if parent_next.last().copied() == Some(right_sibling) =>
-                {
-                    path = parent_next;
-                }
-                (right_sibling, parent_next) => {
-                    return Err(PagedbError::leaf_sibling_mismatch(
-                        leaf_page_id,
-                        right_sibling,
-                        parent_next.and_then(|path| path.last().copied()),
-                    ));
-                }
+            match self.next_leaf_after(&path).await? {
+                Some(next_path) => path = next_path,
+                None => return Ok(out),
             }
         }
     }

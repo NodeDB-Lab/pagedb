@@ -204,7 +204,7 @@ impl<V: Vfs> BTree<V> {
         }
         visited.insert(root, PageKind::OverflowRoot);
 
-        let root_info = overflow::read_root_page(&self.pager, self.realm_id, root).await?;
+        let root_info = overflow::read_root_page(&self.pager, self.realm_id, root, None).await?;
         if let Some(dest) = reseal_to {
             self.pager
                 .reseal_page_to(root, self.realm_id, PageKind::OverflowRoot, dest)
@@ -366,7 +366,7 @@ impl<V: Vfs> BTree<V> {
         }
         out.insert(root);
 
-        let info = overflow::read_root_page(&self.pager, self.realm_id, root).await?;
+        let info = overflow::read_root_page(&self.pager, self.realm_id, root, None).await?;
         let mut chain_id = info.next;
 
         while chain_id != 0 {

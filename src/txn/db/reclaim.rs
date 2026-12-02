@@ -49,6 +49,9 @@ pub(super) struct StagedFreeList {
     /// Entry count of the staged chain. `None` when an untouched chain never
     /// had a readable head.
     pub entries: Option<u64>,
+    /// Free pages that secure delete overwrites with blank `Free` pages in the
+    /// staged image. The staged chain already tags them as holding no bytes.
+    pub scrub_page_ids: Vec<u64>,
 }
 
 impl<V: Vfs + Clone> Db<V> {
@@ -98,6 +101,7 @@ impl<V: Vfs + Clone> Db<V> {
                 free_list_root_page_id: state.free_list_root_page_id,
                 next_page_id: alloc_cursor,
                 entries: state.free_list_entries,
+                scrub_page_ids: Vec::new(),
             });
         }
 
@@ -133,6 +137,14 @@ impl<V: Vfs + Clone> Db<V> {
             .filter(|(freed_at, _)| *freed_at < floor)
             .map(|(_, page_id)| *page_id)
             .collect();
+        // Secure delete blanks the hosts the rewrite does not carve. The same
+        // proof that lets the chain overwrite a host covers a blank page.
+        let scrub_planned = if self.pager.secure_delete() {
+            let safe: std::collections::HashSet<u64> = host_candidates.iter().copied().collect();
+            freelist::retag_for_scrub(&mut entries, &safe)
+        } else {
+            Vec::new()
+        };
 
         // Tag the reclaimed pages with the commit this apply installs so the
         // floor keeps them out of circulation for as long as a reader pinned at
@@ -151,7 +163,7 @@ impl<V: Vfs + Clone> Db<V> {
                 .map(|&page_id| (CHAIN_METADATA_CID, page_id)),
         );
 
-        let (free_list_root_page_id, next_page_id) = freelist::rewrite_chain(
+        let rewritten = freelist::rewrite_chain(
             &self.pager,
             self.realm_id,
             self.page_size,
@@ -162,13 +174,15 @@ impl<V: Vfs + Clone> Db<V> {
             freelist::ChainTail::EMPTY,
         )
         .await?;
+        let free_list_root_page_id = rewritten.head;
         // The head is dirty in the cache, so this count costs no file read.
         let entries =
             freelist::count_chain(&self.pager, self.realm_id, free_list_root_page_id).await?;
         Ok(StagedFreeList {
             free_list_root_page_id,
-            next_page_id,
+            next_page_id: rewritten.next_page,
             entries: Some(entries),
+            scrub_page_ids: freelist::uncarved(scrub_planned, &rewritten.carved),
         })
     }
 

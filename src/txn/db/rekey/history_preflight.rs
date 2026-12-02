@@ -36,7 +36,8 @@ use crate::vfs::Vfs;
 use super::super::catalog::history_policy::{ALL_HISTORY_ROWS, proves_unreadable_pages};
 use super::super::core::{Db, WriterState, decode_commit_meta};
 use super::super::history_carry::HistoryCarry;
-use super::main::{HISTORY_ROOT_BATCH, RekeyCatalogCommit, RekeyHistoryRoot};
+use super::catalog_commit::{RekeyCatalogCommit, RekeyHistoryRoot};
+use super::main::HISTORY_ROOT_BATCH;
 use super::rebuild::stage_needs_rebuild;
 
 impl<V: Vfs + Clone> Db<V> {

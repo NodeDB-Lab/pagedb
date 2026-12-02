@@ -6,7 +6,7 @@ use crate::crypto::SecretKey;
 use crate::errors::PagedbError;
 use crate::txn::db::{Db, DbModeCapabilities};
 use crate::txn::mode::DbMode;
-use crate::vfs::{Vfs, remove_if_present};
+use crate::vfs::{Vfs, remove_file_if_present};
 
 use super::trees::copy_live_state;
 
@@ -38,15 +38,23 @@ impl<V: Vfs + Clone> Db<V> {
         // An earlier attempt that never published can leave its scratch and
         // segments behind. Nothing names either, so they are dropped first.
         let scratch = format!("{}.fork", self.main_db_path);
-        remove_if_present(&*self.vfs, &scratch).await?;
-        crate::recovery::fork::discard_forked_segments(&*self.vfs).await?;
+        let removal = self.pager.file_removal();
+        remove_file_if_present(&*self.vfs, &scratch, removal).await?;
+        crate::recovery::fork::discard_forked_segments(&*self.vfs, removal).await?;
         if let Err(error) = self.build_fork(&new_kek, &scratch).await {
             // Cleanup is best-effort. The directory stays intact either way.
             // The next attempt removes a leftover scratch before it starts.
-            let _ = self.vfs.remove(&scratch).await;
+            if let Err(remove_error) = remove_file_if_present(&*self.vfs, &scratch, removal).await {
+                tracing::warn!(%remove_error, "fork scratch stayed; the next attempt removes it");
+            }
             return Err(error);
         }
 
+        // The rename releases the restored file. Secure delete names it first.
+        // This handle is consumed below, so the open that follows the rename
+        // resolves the second name and wipes the replaced file. A failed rename
+        // leaves the name to that resolve too, which tells the two cases apart.
+        let _wipe = self.stage_replaced_image_wipe().await?;
         // Close the cached `main.db` handle first. On Windows an open handle
         // blocks the rename. On Unix an open handle still reads the replaced
         // inode.

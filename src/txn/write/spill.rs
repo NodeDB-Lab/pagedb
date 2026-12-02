@@ -104,6 +104,7 @@ impl<V: Vfs + Clone> SpillScope<'_, '_, V> {
             page_id: segment_index,
             realm_id,
             segment_id: file_id,
+            birth: crate::crypto::aad::NO_BIRTH,
         });
 
         let mut body = bytes.to_vec();
@@ -197,6 +198,7 @@ impl<V: Vfs + Clone> SpillScope<'_, '_, V> {
             page_id: handle.0,
             realm_id: self.txn.db.realm_id,
             segment_id: self.txn.db.file_id,
+            birth: crate::crypto::aad::NO_BIRTH,
         });
 
         cipher.decrypt(&nonce, &aad, body, &tag)?;
@@ -267,7 +269,8 @@ impl<'db, V: Vfs + Clone> WriteTxn<'db, V> {
         // The path stays set across the await. A dropped future then leaves it for
         // `Drop`, which hands it to the next `begin_write`.
         if let Some(path) = self.spill_path.as_deref() {
-            let _ = self.db.vfs.remove(path).await;
+            let removal = self.db.pager.file_removal();
+            let _ = crate::vfs::remove_file(&*self.db.vfs, path, removal).await;
         }
         self.spill_path = None;
     }

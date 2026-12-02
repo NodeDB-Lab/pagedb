@@ -10,7 +10,7 @@ use crate::segment::writer::{STAGING_DIR, SegmentWriter};
 use crate::txn::write::SegmentSideEffect;
 use crate::vfs::types::OpenMode;
 use crate::vfs::{Vfs, VfsFile};
-use crate::{RealmId, Result};
+use crate::{CommitId, RealmId, Result};
 
 use super::super::mode::DbMode;
 use super::DbModeCapabilities;
@@ -110,12 +110,13 @@ impl<V: Vfs + Clone> Db<V> {
         if catalog_root == 0 {
             return Ok(Vec::new());
         }
-        let tree = BTree::open(
+        let tree = BTree::open_snapshot(
             self.pager.clone(),
             self.realm_id,
             catalog_root,
             next,
             self.page_size,
+            CommitId(snap.commit_id),
         );
         let start = Catalog::segment_key(realm, prefix.as_bytes())?;
         let rows = tree.scan_prefix(&start).await?;
@@ -125,6 +126,27 @@ impl<V: Vfs + Clone> Db<V> {
             out.push(meta);
         }
         Ok(out)
+    }
+
+    /// Whether a reader can still reach a segment that commit
+    /// `tombstone_commit` retired.
+    ///
+    /// A tracked reader pins it when its catalog snapshot names the segment.
+    /// A reader-table pin carries no catalog root, so a pin below
+    /// `tombstone_commit` counts as reaching the segment.
+    pub(crate) async fn segment_retirement_pinned(
+        &self,
+        segment_id: [u8; 16],
+        tombstone_commit: u64,
+    ) -> Result<bool> {
+        if self
+            .oldest_external_pin()
+            .await?
+            .is_some_and(|pin| pin < tombstone_commit)
+        {
+            return Ok(true);
+        }
+        self.segment_id_is_reader_pinned(segment_id).await
     }
 
     /// Return `true` if any currently tracked reader's catalog snapshot
@@ -319,7 +341,10 @@ impl<V: Vfs + Clone> Db<V> {
         segment_id: [u8; 16],
         commit_id: u64,
     ) -> Result<SegmentReconciliation> {
-        if self.segment_id_is_reader_pinned(segment_id).await? {
+        if self
+            .segment_retirement_pinned(segment_id, commit_id)
+            .await?
+        {
             self.enqueue_pending_tombstone(PendingTombstone {
                 segment_id,
                 commit_id,
@@ -331,10 +356,11 @@ impl<V: Vfs + Clone> Db<V> {
             crate::hex::to_hex_lower(&segment_id),
             commit_id
         );
+        let removal = self.pager.file_removal();
         if self.path_exists(&tomb).await? {
             // A retirement that was interrupted between the rename and the
             // removal below.
-            self.vfs.remove(&tomb).await?;
+            crate::vfs::remove_file(&*self.vfs, &tomb, removal).await?;
             return Ok(SegmentReconciliation::Complete);
         }
         let live = crate::segment::writer::live_path(&segment_id);
@@ -342,7 +368,9 @@ impl<V: Vfs + Clone> Db<V> {
             return Ok(SegmentReconciliation::Complete);
         }
         self.vfs.rename(&live, &tomb).await?;
-        self.vfs.remove(&tomb).await?;
+        // Secure delete zero-fills the parked file before the unlink. The
+        // rename stays first, so the crash boundary does not move.
+        crate::vfs::remove_file(&*self.vfs, &tomb, removal).await?;
         Ok(SegmentReconciliation::Complete)
     }
 
@@ -370,7 +398,10 @@ impl<V: Vfs + Clone> Db<V> {
 
         let mut taken = self.take_pending_tombstones(MAX_PER_COMMIT);
         while let Some(entry) = taken.front() {
-            if self.segment_id_is_reader_pinned(entry.segment_id).await? {
+            if self
+                .segment_retirement_pinned(entry.segment_id, entry.commit_id)
+                .await?
+            {
                 self.enqueue_pending_tombstone(entry);
             } else {
                 self.tombstone_segment(entry.segment_id, entry.commit_id)
@@ -432,12 +463,13 @@ impl<V: Vfs + Clone> Db<V> {
         if catalog_root == 0 {
             return Err(PagedbError::NotFound);
         }
-        let tree = BTree::open(
+        let tree = BTree::open_snapshot(
             self.pager.clone(),
             self.realm_id,
             catalog_root,
             next,
             self.page_size,
+            CommitId(snap.commit_id),
         );
         let key = Catalog::segment_key(realm, name.as_bytes())?;
         let value = tree.get(&key).await?.ok_or(PagedbError::NotFound)?;

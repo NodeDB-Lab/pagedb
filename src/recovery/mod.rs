@@ -18,4 +18,4 @@ pub use history_report::{HistorySealVerdict, SealOrderVoid, StaleHistoryRow, Sta
 // `pub` here is crate-scoped in effect: the `recovery` module itself is
 // `pub(crate)`, so these do not escape the crate. The deep-walk items above are
 // re-exported from the crate root and are the only public part of recovery.
-pub use reconcile::{repair_catalog, verify_catalog};
+pub use reconcile::{CatalogScan, repair_catalog, verify_catalog};

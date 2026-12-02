@@ -1,10 +1,8 @@
 //! Read-path operations: point lookups and value resolution.
 
-use std::sync::Arc;
-
-use crate::pager::{PageGuard, Pager};
+use crate::Result;
+use crate::pager::PageGuard;
 use crate::vfs::Vfs;
-use crate::{RealmId, Result};
 
 use bytes::Bytes;
 
@@ -31,7 +29,7 @@ impl<V: Vfs> BTree<V> {
         // Root could itself be a fresh leaf (single-leaf tree mutated in
         // this txn). Pull the value from the cache instead of the pager.
         if let Some(leaf) = self.fresh_leaves.get(&self.root_page_id) {
-            return Self::value_from_cached_leaf(&self.pager, self.realm_id, leaf, key).await;
+            return self.value_from_cached_leaf(leaf, key).await;
         }
         let (root_guard, root_kind) = self.read_node_guard(self.root_page_id).await?;
         self.get_from_node(key, self.root_page_id, &root_guard, root_kind)
@@ -77,6 +75,7 @@ impl<V: Vfs> BTree<V> {
                     *total_len,
                     offset,
                     len,
+                    self.birth_bound,
                 )
                 .await?;
                 Ok(Some(Bytes::from(slice)))
@@ -86,12 +85,7 @@ impl<V: Vfs> BTree<V> {
 
     /// Resolve `key` against an in-memory `Leaf` (from `fresh_leaves` /
     /// `dirty_leaves`), following any overflow chain via the pager.
-    async fn value_from_cached_leaf(
-        pager: &Arc<Pager<V>>,
-        realm_id: RealmId,
-        leaf: &Leaf,
-        key: &[u8],
-    ) -> Result<Option<Bytes>> {
+    async fn value_from_cached_leaf(&self, leaf: &Leaf, key: &[u8]) -> Result<Option<Bytes>> {
         match leaf.get(key) {
             None => Ok(None),
             // Uncommitted: held by the decoded leaf rather than by a page, but
@@ -101,7 +95,7 @@ impl<V: Vfs> BTree<V> {
                 total_len,
                 root_page_id,
             }) => {
-                let v = overflow::read_chain(pager, realm_id, *root_page_id, *total_len).await?;
+                let v = self.read_overflow(*root_page_id, *total_len).await?;
                 Ok(Some(Bytes::from(v)))
             }
         }
@@ -152,7 +146,7 @@ impl<V: Vfs> BTree<V> {
             // Fresh-from-split leaves only live in `fresh_leaves` until
             // flush. If the next child is one, resolve from cache.
             if let Some(leaf) = self.fresh_leaves.get(&page_id) {
-                return Self::value_from_cached_leaf(&self.pager, self.realm_id, leaf, key).await;
+                return self.value_from_cached_leaf(leaf, key).await;
             }
             let (guard, kind) = self.read_node_guard(page_id).await?;
             match kind {
@@ -189,9 +183,7 @@ impl<V: Vfs> BTree<V> {
                     total_len,
                     root_page_id,
                 }) => {
-                    let v =
-                        overflow::read_chain(&self.pager, self.realm_id, *root_page_id, *total_len)
-                            .await?;
+                    let v = self.read_overflow(*root_page_id, *total_len).await?;
                     Ok(Some(Bytes::from(v)))
                 }
             };
@@ -207,8 +199,7 @@ impl<V: Vfs> BTree<V> {
                 total_len,
                 root_page_id,
             } => {
-                let v = overflow::read_chain(&self.pager, self.realm_id, root_page_id, total_len)
-                    .await?;
+                let v = self.read_overflow(root_page_id, total_len).await?;
                 Ok(Some(Bytes::from(v)))
             }
         }
@@ -223,9 +214,22 @@ impl<V: Vfs> BTree<V> {
             LeafValue::Overflow {
                 total_len,
                 root_page_id,
-            } => overflow::read_chain(&self.pager, self.realm_id, *root_page_id, *total_len)
+            } => self
+                .read_overflow(*root_page_id, *total_len)
                 .await
                 .map(Bytes::from),
         }
+    }
+
+    /// Read a whole overflow value under this tree's birth bound.
+    async fn read_overflow(&self, root_page_id: u64, total_len: u64) -> Result<Vec<u8>> {
+        overflow::read_chain(
+            &self.pager,
+            self.realm_id,
+            root_page_id,
+            total_len,
+            self.birth_bound,
+        )
+        .await
     }
 }

@@ -6,7 +6,7 @@
 //! and is reclaimable without inspection.
 
 use crate::Result;
-use crate::vfs::Vfs;
+use crate::vfs::{FileRemoval, Vfs, remove_file};
 
 /// Directory holding per-transaction spill scratch.
 const SCRATCH_DIR: &str = "tmp";
@@ -14,11 +14,12 @@ const SCRATCH_DIR: &str = "tmp";
 /// Prefix of a spill scratch file name, completed by the transaction sequence.
 const SCRATCH_PREFIX: &str = "scratch-";
 
-/// Delete the spill scratch left by handles that closed without cleaning up.
+/// Delete, as `removal` selects, the spill scratch left by handles that closed
+/// without cleaning up.
 ///
 /// Callers must hold write authority over the store: this removes files, and a
 /// handle that only observes must not. Returns the number of files deleted.
-pub async fn delete_orphaned_scratch<V: Vfs + Clone>(vfs: &V) -> Result<u64> {
+pub async fn delete_orphaned_scratch<V: Vfs + Clone>(vfs: &V, removal: FileRemoval) -> Result<u64> {
     let entries = vfs.list_dir(SCRATCH_DIR).await?;
     let mut count: u64 = 0;
     for name in entries {
@@ -28,7 +29,7 @@ pub async fn delete_orphaned_scratch<V: Vfs + Clone>(vfs: &V) -> Result<u64> {
         if !name.starts_with(SCRATCH_PREFIX) {
             continue;
         }
-        vfs.remove(&format!("{SCRATCH_DIR}/{name}")).await?;
+        remove_file(vfs, &format!("{SCRATCH_DIR}/{name}"), removal).await?;
         count += 1;
     }
     if count > 0 {
@@ -59,7 +60,12 @@ mod tests {
         write(&vfs, "tmp/scratch-9").await;
         write(&vfs, "tmp/unrelated").await;
 
-        assert_eq!(delete_orphaned_scratch(&vfs).await.unwrap(), 2);
+        assert_eq!(
+            delete_orphaned_scratch(&vfs, FileRemoval::Unlink)
+                .await
+                .unwrap(),
+            2
+        );
 
         assert!(vfs.open("tmp/scratch-1", OpenMode::Read).await.is_err());
         assert!(vfs.open("tmp/scratch-9", OpenMode::Read).await.is_err());
@@ -69,6 +75,11 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn absent_scratch_directory_is_not_an_error() {
         let vfs = MemVfs::new();
-        assert_eq!(delete_orphaned_scratch(&vfs).await.unwrap(), 0);
+        assert_eq!(
+            delete_orphaned_scratch(&vfs, FileRemoval::Unlink)
+                .await
+                .unwrap(),
+            0
+        );
     }
 }

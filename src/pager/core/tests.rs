@@ -30,6 +30,7 @@ async fn mk_pager_on<V: Vfs>(vfs: V) -> Pager<V> {
         dek_lru_capacity: 16,
         observer_retry_count: 0,
         metrics_enabled: true,
+        secure_delete: false,
     };
     Pager::open(vfs, mk, cfg).await.unwrap()
 }

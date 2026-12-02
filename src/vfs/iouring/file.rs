@@ -28,7 +28,7 @@ use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 
 use io_uring::opcode;
-use io_uring::types::Fd;
+use io_uring::types::{Fd, FsyncFlags};
 
 use crate::Result;
 use crate::errors::PagedbError;
@@ -136,6 +136,23 @@ impl IouringFile {
             }
         }
     }
+
+    async fn sync_with_flags(&mut self, flags: FsyncFlags) -> Result<()> {
+        let turn = self.order.enter().await;
+        let (file, ring) = self.shared();
+        offload(move || {
+            let _turn = turn;
+            let fd = Fd(file.as_raw_fd());
+            let entry = opcode::Fsync::new(fd).flags(flags).build().user_data(0);
+            // `Fsync` carries no buffer pointer, so there is nothing the
+            // kernel could still be reading; the unit payload makes that
+            // explicit rather than leaving an empty allocation to leak.
+            let (results, ()) = IouringFile::run_cycle(&ring, &[entry], ())?;
+            single_result(&results)?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 impl VfsFile for IouringFile {
@@ -157,10 +174,7 @@ impl VfsFile for IouringFile {
                 .build()
                 .user_data(0);
             let (results, scratch) = IouringFile::run_cycle(&ring, &[entry], scratch)?;
-            let n = single_result(&results)?;
-            // `single_result` rejects a negative CQE, so this is non-negative.
-            #[allow(clippy::cast_sign_loss)]
-            let read = checked_read_count(n as usize, len)?;
+            let read = checked_read_count(single_result(&results)?, len)?;
             Ok((scratch, read))
         })
         .await?;
@@ -201,12 +215,7 @@ impl VfsFile for IouringFile {
 
             let mut out: Vec<(Vec<u8>, usize)> = Vec::with_capacity(plan.len());
             for ((_, len), (scratch, res)) in plan.iter().zip(buffers.into_iter().zip(results)) {
-                if res < 0 {
-                    return Err(PagedbError::Io(std::io::Error::from_raw_os_error(-res)));
-                }
-                // res >= 0 guaranteed above.
-                #[allow(clippy::cast_sign_loss)]
-                let nread = checked_read_count(res as usize, *len)?;
+                let nread = checked_read_count(cqe_count(res)?, *len)?;
                 out.push((scratch, nread));
             }
             Ok(out)
@@ -246,11 +255,8 @@ impl VfsFile for IouringFile {
                 .build()
                 .user_data(0);
             let (results, data) = IouringFile::run_cycle(&ring, &[entry], data)?;
-            let n = single_result(&results)?;
+            let written = single_result(&results)?;
             drop(data);
-            // `single_result` rejects a negative CQE, so this is non-negative.
-            #[allow(clippy::cast_sign_loss)]
-            let written = n as usize;
             Ok(written)
         })
         .await
@@ -352,20 +358,11 @@ impl VfsFile for IouringFile {
     }
 
     async fn sync(&mut self) -> Result<()> {
-        let turn = self.order.enter().await;
-        let (file, ring) = self.shared();
-        offload(move || {
-            let _turn = turn;
-            let fd = Fd(file.as_raw_fd());
-            let entry = opcode::Fsync::new(fd).build().user_data(0);
-            // `Fsync` carries no buffer pointer, so there is nothing the
-            // kernel could still be reading; the unit payload makes that
-            // explicit rather than leaving an empty allocation to leak.
-            let (results, ()) = IouringFile::run_cycle(&ring, &[entry], ())?;
-            single_result(&results)?;
-            Ok(())
-        })
-        .await
+        self.sync_with_flags(FsyncFlags::empty()).await
+    }
+
+    async fn sync_data(&mut self) -> Result<()> {
+        self.sync_with_flags(FsyncFlags::DATASYNC).await
     }
 
     async fn truncate(&mut self, len: u64) -> Result<()> {
@@ -407,12 +404,15 @@ impl VfsFile for IouringFile {
 }
 
 /// Unwrap a one-entry cycle's result, turning a negative CQE into its errno.
-fn single_result(results: &[i32]) -> Result<i32> {
+fn single_result(results: &[i32]) -> Result<usize> {
     let result = *results
         .first()
         .ok_or_else(|| PagedbError::Io(std::io::Error::other("io_uring: no CQE for entry")))?;
-    if result < 0 {
-        return Err(PagedbError::Io(std::io::Error::from_raw_os_error(-result)));
-    }
-    Ok(result)
+    cqe_count(result)
+}
+
+/// Convert a CQE result to a byte count, turning a negative value into its errno.
+fn cqe_count(result: i32) -> Result<usize> {
+    usize::try_from(result)
+        .map_err(|_| PagedbError::Io(std::io::Error::from_raw_os_error(result.saturating_neg())))
 }

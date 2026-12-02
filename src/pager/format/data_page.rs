@@ -1,6 +1,11 @@
-//! Format A — encrypted data page envelope (24-byte header + body + 16-byte
+//! Format A — encrypted data page envelope (32-byte header + body + 16-byte
 //! AEAD tag). Used for every B+ tree, counter, catalog, and segment data
 //! page.
+//!
+//! Header: `cipher_id` (1) ‖ `page_kind` (1) ‖ `flags` (2) ‖ `mk_epoch` (8) ‖
+//! `nonce` (12) ‖ `birth` (8). The header is cleartext. The AAD binds every
+//! field except `flags` and the nonce, and the nonce feeds the AEAD itself.
+//! `birth` is the commit that wrote the page.
 
 use crate::Result;
 use crate::crypto::{Aad, Cipher, CipherId, Nonce};
@@ -8,7 +13,7 @@ use crate::errors::PagedbError;
 
 use super::page_kind::PageKind;
 
-pub const HEADER_LEN: usize = 24;
+pub const HEADER_LEN: usize = 32;
 pub const TAG_LEN: usize = 16;
 pub const ENVELOPE_OVERHEAD: usize = HEADER_LEN + TAG_LEN;
 
@@ -17,6 +22,7 @@ const OFF_PAGE_KIND: usize = 1;
 const OFF_FLAGS: usize = 2;
 const OFF_MK_EPOCH: usize = 4;
 const OFF_NONCE: usize = 12;
+const OFF_BIRTH: usize = 24;
 // body starts at HEADER_LEN; tag is at end-TAG_LEN.
 
 /// Number of usable body bytes in a `page_size`-byte page.
@@ -46,7 +52,8 @@ pub fn body_mut(page: &mut [u8]) -> &mut [u8] {
 ///
 /// `aad` must already encode the same `cipher_id`, `page_kind`, `mk_epoch`,
 /// and other identity fields the header carries — pagedb relies on AAD as
-/// the cryptographic binding between the header and the body.
+/// the cryptographic binding between the header and the body. The header's
+/// `birth` is copied from `aad`.
 pub fn seal_data_page(
     page_buf: &mut [u8],
     page_kind: PageKind,
@@ -73,7 +80,21 @@ pub fn seal_data_page(
     page_buf[OFF_FLAGS..OFF_FLAGS + 2].copy_from_slice(&flags.to_le_bytes());
     page_buf[OFF_MK_EPOCH..OFF_MK_EPOCH + 8].copy_from_slice(&mk_epoch.to_le_bytes());
     page_buf[OFF_NONCE..OFF_NONCE + 12].copy_from_slice(nonce.as_bytes());
+    page_buf[OFF_BIRTH..OFF_BIRTH + 8].copy_from_slice(&aad.birth_bytes());
     Ok(())
+}
+
+/// Extract the cleartext `birth` field: the commit that wrote the page.
+///
+/// The AAD binds it, so the value counts only once the page has opened under
+/// an AAD built from it.
+pub fn extract_page_birth(page_buf: &[u8]) -> Result<u64> {
+    if page_buf.len() < ENVELOPE_OVERHEAD + 1 {
+        return Err(PagedbError::PayloadTooLarge);
+    }
+    let mut birth = [0u8; 8];
+    birth.copy_from_slice(&page_buf[OFF_BIRTH..OFF_BIRTH + 8]);
+    Ok(u64::from_le_bytes(birth))
 }
 
 /// Extract the `cipher_id` and `mk_epoch` fields from the on-disk page header
@@ -179,6 +200,11 @@ pub fn open_data_page(
     if page_buf[OFF_PAGE_KIND] != expected_aad.0[1] {
         return Err(PagedbError::ChecksumFailure);
     }
+    // The same check for the birth field: the header must carry the birth
+    // the AAD names.
+    if page_buf[OFF_BIRTH..OFF_BIRTH + 8] != expected_aad.birth_bytes() {
+        return Err(PagedbError::ChecksumFailure);
+    }
     let body_end = page_buf.len() - TAG_LEN;
     let mut tag = [0u8; TAG_LEN];
     tag.copy_from_slice(&page_buf[body_end..body_end + TAG_LEN]);
@@ -214,6 +240,7 @@ mod tests {
             page_id,
             realm_id: realm,
             segment_id: MAIN_DB_SEGMENT_ID,
+            birth: 0,
         });
         let nonce = Nonce::from_parts([0xAB; 6], 7);
         (cipher, aad, nonce)
@@ -276,6 +303,7 @@ mod tests {
             page_id: 1,
             realm_id: RealmId([0; 16]),
             segment_id: MAIN_DB_SEGMENT_ID,
+            birth: 0,
         });
         let nonce = Nonce::from_parts([0xCD; 6], 1);
         let mut buf = vec![0u8; PAGE];
@@ -296,6 +324,7 @@ mod tests {
             page_id: 1,
             realm_id: RealmId([0; 16]),
             segment_id: MAIN_DB_SEGMENT_ID,
+            birth: 0,
         });
         let nonce = Nonce::from_parts([0xCD; 6], 1);
         let mut buf = vec![0u8; PAGE];
@@ -334,9 +363,82 @@ mod tests {
             page_id: 99, // wrong page_id
             realm_id: RealmId([3; 16]),
             segment_id: MAIN_DB_SEGMENT_ID,
+            birth: 0,
         });
         let err = open_data_page(&mut buf, &bad_aad, &cipher).unwrap_err();
         assert!(matches!(err, PagedbError::ChecksumFailure));
+    }
+
+    /// The header carries the birth the AAD names. An edited birth fails to
+    /// open under the AAD a reader builds from it, under every cipher.
+    #[test]
+    fn birth_rides_in_the_header_and_an_edit_fails_the_tag() {
+        let mk = derive_mk(&[1u8; 32], &[0u8; 16], 0).unwrap();
+        let (cipher, aad, nonce) = build_aead(RealmId([3; 16]), 42, &mk, PageKind::BTreeLeaf);
+        let born = Aad::from_fields(AadFields {
+            birth: 0x0102_0304,
+            ..aad_fields(&aad)
+        });
+        let mut buf = vec![0u8; PAGE];
+        seal_data_page(&mut buf, PageKind::BTreeLeaf, 0, 0, &nonce, &born, &cipher).unwrap();
+        assert_eq!(extract_page_birth(&buf).unwrap(), 0x0102_0304);
+        let mut edited = buf.clone();
+        edited[OFF_BIRTH] ^= 1;
+        let edited_aad = Aad::from_fields(AadFields {
+            birth: extract_page_birth(&edited).unwrap(),
+            ..aad_fields(&aad)
+        });
+        assert!(matches!(
+            open_data_page(&mut edited, &edited_aad, &cipher),
+            Err(PagedbError::ChecksumFailure)
+        ));
+        // An AAD naming another birth than the header refuses before any tag work.
+        assert!(matches!(
+            open_data_page(&mut buf.clone(), &aad, &cipher),
+            Err(PagedbError::ChecksumFailure)
+        ));
+        assert!(open_data_page(&mut buf, &born, &cipher).is_ok());
+
+        let ik = derive_ik(&mk, RealmId([0; 16]), &TEST_FILE_ID).unwrap();
+        let mac = Cipher::new_plaintext_mac(ik);
+        let mac_aad = Aad::from_fields(AadFields {
+            cipher_id: mac.id().as_byte(),
+            birth: 9,
+            ..aad_fields(&aad)
+        });
+        let mut page = vec![0u8; PAGE];
+        seal_data_page(&mut page, PageKind::BTreeLeaf, 0, 0, &nonce, &mac_aad, &mac).unwrap();
+        page[OFF_BIRTH] ^= 1;
+        let forged = Aad::from_fields(AadFields {
+            cipher_id: mac.id().as_byte(),
+            birth: extract_page_birth(&page).unwrap(),
+            ..aad_fields(&aad)
+        });
+        assert!(matches!(
+            open_data_page(&mut page, &forged, &mac),
+            Err(PagedbError::ChecksumFailure)
+        ));
+    }
+
+    /// The fields `build_aead` used, recovered from its AAD bytes.
+    fn aad_fields(aad: &Aad) -> AadFields {
+        let mut epoch = [0u8; 8];
+        epoch.copy_from_slice(&aad.0[2..10]);
+        let mut page_id = [0u8; 8];
+        page_id.copy_from_slice(&aad.0[10..18]);
+        let mut realm = [0u8; 16];
+        realm.copy_from_slice(&aad.0[18..34]);
+        let mut segment_id = [0u8; 16];
+        segment_id.copy_from_slice(&aad.0[34..50]);
+        AadFields {
+            cipher_id: aad.0[0],
+            page_kind: aad.0[1],
+            mk_epoch: u64::from_le_bytes(epoch),
+            page_id: u64::from_le_bytes(page_id),
+            realm_id: RealmId(realm),
+            segment_id,
+            birth: u64::from_le_bytes(aad.birth_bytes()),
+        }
     }
 
     #[test]
@@ -370,6 +472,7 @@ mod tests {
             page_id: 0,
             realm_id: RealmId([0; 16]),
             segment_id: MAIN_DB_SEGMENT_ID,
+            birth: 0,
         });
         let err = open_data_page(&mut buf, &aad, &cipher).unwrap_err();
         assert!(matches!(err, PagedbError::IllegalPageKind));

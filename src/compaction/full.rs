@@ -32,25 +32,44 @@ pub async fn compact_now<V: Vfs + Clone>(db: &Db<V>) -> Result<CompactStats> {
         .await
 }
 
-#[allow(clippy::too_many_lines)]
 async fn compact_now_inner<V: Vfs + Clone>(db: &Db<V>) -> Result<CompactStats> {
+    let (mut state, visibility_guard) = acquire_compaction_locks(db).await?;
+    compact_locked(db, &mut state, &visibility_guard).await
+}
+
+/// Check the handle, then take the writer lock and the visibility gate's write
+/// side, in the global destructive-operation order.
+pub(super) async fn acquire_compaction_locks<V: Vfs + Clone>(
+    db: &Db<V>,
+) -> Result<(
+    tokio::sync::MutexGuard<'_, WriterState>,
+    tokio::sync::RwLockWriteGuard<'_, ()>,
+)> {
     db.ensure_usable()?;
     db.require_mode(
         "compaction",
         crate::txn::mode::DbMode::Standalone,
         crate::txn::db::DbModeCapabilities::allows_store_maintenance,
     )?;
-
-    let mut result = CompactStats::default();
-
     // Acquire exclusive writer lock for the entire compact operation.
-    let mut state = db.writer.lock().await;
+    let state = db.writer.lock().await;
     db.ensure_usable()?;
     #[cfg(test)]
     db.notify_writer_waiting();
     // Keep reader admission closed from the pin scan through the main-file
     // swap, directory sync, and published replacement snapshot.
     let visibility_guard = db.visibility_gate.write().await;
+    Ok((state, visibility_guard))
+}
+
+/// The compaction pass proper, run under the locks from
+/// [`acquire_compaction_locks`]. Declines while any reader is registered.
+pub(super) async fn compact_locked<V: Vfs + Clone>(
+    db: &Db<V>,
+    state: &mut WriterState,
+    visibility_guard: &tokio::sync::RwLockWriteGuard<'_, ()>,
+) -> Result<CompactStats> {
+    let mut result = CompactStats::default();
 
     // Compaction relocates and/or truncates pages, invalidating every page id
     // cached for runtime reuse. Drop those reuse hints so a post-compaction
@@ -81,7 +100,10 @@ async fn compact_now_inner<V: Vfs + Clone>(db: &Db<V>) -> Result<CompactStats> {
     // atomic rename; main.db is never modified until the rename (see
     // `super::repack`).
     if state.free_list_root_page_id != 0 {
-        let repack = super::repack::atomic_dense_repack(db, &mut state, &visibility_guard).await?;
+        // The rename releases the old file unwritten. Secure delete blanks its
+        // free pages first.
+        db.blank_free_pages_in_place(state).await?;
+        let repack = super::repack::atomic_dense_repack(db, state, visibility_guard).await?;
         result.main_db_pages_reclaimed = repack.pages_reclaimed;
         result.bytes_truncated = repack.bytes_truncated;
     }
@@ -94,7 +116,7 @@ async fn compact_now_inner<V: Vfs + Clone>(db: &Db<V>) -> Result<CompactStats> {
     let segment_prefix = [CatalogRowKind::Segment as u8];
     let mut cursor: Vec<u8> = segment_prefix.to_vec();
     loop {
-        let batch = segment_rows_from(&db.pager, db.realm_id, &state, &cursor).await?;
+        let batch = segment_rows_from(&db.pager, db.realm_id, state, &cursor).await?;
         let Some((last_key, _)) = batch.last() else {
             break;
         };
@@ -104,7 +126,7 @@ async fn compact_now_inner<V: Vfs + Clone>(db: &Db<V>) -> Result<CompactStats> {
         let exhausted = batch.len() < SEGMENT_ROW_BATCH;
 
         for (key, meta) in batch {
-            repack_one_segment(db, &mut state, &visibility_guard, &key, &meta, &mut result).await?;
+            repack_one_segment(db, state, visibility_guard, &key, &meta, &mut result).await?;
         }
 
         if exhausted {

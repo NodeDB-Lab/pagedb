@@ -158,12 +158,11 @@ pub enum CorruptionDetail {
     /// A leaf's persisted right-sibling link disagrees with the leaf its parent
     /// path says comes next.
     ///
-    /// Both encode "the next leaf", so both must name it. A disagreement means
-    /// one of them outlived the page it points at — a sibling link left behind
-    /// by a page that was freed and handed to another node, or a parent whose
-    /// child pointer was rewritten without its leaves. `parent_next` is `None`
-    /// when the parent path has no successor at all yet the leaf still claims
-    /// one.
+    /// No pagedb walk returns this variant. Leaf sibling links are not
+    /// maintained: a commit relocates a leaf by copy-on-write and rewrites only
+    /// its parent spine. A stale link is therefore normal and is not corruption.
+    /// Every walk finds the next leaf through the parents. The variant stays
+    /// for embedders that match on it.
     LeafSiblingMismatch {
         leaf_page_id: u64,
         right_sibling: u64,

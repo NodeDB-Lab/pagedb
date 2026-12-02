@@ -54,7 +54,7 @@ async fn the_unknown_outcome_error_displays_its_cause_on_every_call() {
     }
 }
 
-/// The open failed before the write, so no byte landed. The outcome is known: the
+/// A pre-write header failure leaves no byte on disk. The outcome is known: the
 /// previous header stands. The caller gets the cause, and the handle keeps working.
 #[tokio::test(flavor = "current_thread")]
 async fn commit_with_a_failed_header_open_stays_a_plain_error_and_the_handle_works() {
@@ -63,7 +63,7 @@ async fn commit_with_a_failed_header_open_stays_a_plain_error_and_the_handle_wor
 
     let mut txn = db.begin_write().await.unwrap();
     txn.put(b"lost", b"after").await.unwrap();
-    vfs.fail_next_read_write_open(&db.main_db_path);
+    db.pager.fail_next_header_before_write();
     assert!(matches!(txn.commit().await, Err(PagedbError::Io(_))));
 
     db.ensure_usable().unwrap();
@@ -90,8 +90,8 @@ async fn commit_with_a_failed_header_open_stays_a_plain_error_and_the_handle_wor
 
 #[tokio::test(flavor = "current_thread")]
 async fn realm_quota_update_with_a_failed_header_open_stays_a_plain_error() {
-    let (vfs, db) = store_with_base_commit().await;
-    vfs.fail_next_read_write_open(&db.main_db_path);
+    let (_vfs, db) = store_with_base_commit().await;
+    db.pager.fail_next_header_before_write();
 
     assert!(matches!(
         db.set_realm_quotas(REALM, RealmQuotas::default()).await,

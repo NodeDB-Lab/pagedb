@@ -262,6 +262,7 @@ impl<V: Vfs + Clone> SegmentReader<V> {
                 page_id: id,
                 realm_id: self.meta.realm_id,
                 segment_id: self.meta.segment_id,
+                birth: crate::crypto::aad::NO_BIRTH,
             });
             match open_data_page(&mut buf_try, &aad_try, cipher) {
                 Ok(_) => {
@@ -346,12 +347,11 @@ impl<V: Vfs + Clone> SegmentReader<V> {
 
     /// WASM stub — always returns `PagedbError::Unsupported`.
     ///
-    /// Kept `async` to match the native `mmap_view` signature so callers compile
-    /// unchanged on both targets; the stub itself has nothing to await.
+    /// Returns a ready future to match the native `mmap_view` signature, so callers
+    /// compile unchanged on both targets.
     #[cfg(target_arch = "wasm32")]
-    #[allow(clippy::unused_async)]
-    pub async fn mmap_view(&self, _extent: ExtentRef) -> Result<MmapView> {
-        Err(PagedbError::Unsupported)
+    pub fn mmap_view(&self, _extent: ExtentRef) -> impl Future<Output = Result<MmapView>> {
+        std::future::ready(Err(PagedbError::Unsupported))
     }
 
     /// Look up an extent by its `start_page_id` using the binary-searchable

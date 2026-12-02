@@ -41,43 +41,26 @@
 
 use crate::errors::PagedbError;
 use crate::pager::anchor::HeaderCursor;
-use crate::pager::freelist;
-use crate::pager::freelist::CHAIN_METADATA_CID;
-use crate::pager::header::commit_header;
-use crate::pager::structural_header::MainDbHeaderFields;
 use crate::vfs::Vfs;
 use crate::{CommitId, Result};
+use rustc_hash::FxHashSet;
 use std::collections::HashSet;
 
-use super::super::db::{
-    CommitHistoryMeta, PendingWriterState, RETAIN_POLICY_TAG_DISABLED, encode_free_list_root,
-};
+use super::super::db::{PendingWriterState, RETAIN_POLICY_TAG_DISABLED};
+use super::publication::CommitPublication;
 use super::txn::WriteTxn;
 
-impl<V: Vfs + Clone> WriteTxn<'_, V> {
-    /// Flush dirty pages, write the A/B header, apply pending segment side
-    /// effects, and publish the new root to readers. Returns the assigned
-    /// `CommitId`.
-    pub async fn commit(mut self) -> Result<CommitId> {
-        let outcome = self.commit_body().await;
-        // The per-transaction spill file and the byte gauge it feeds belong to
-        // this transaction whichever way it ended: a refused commit that left
-        // `tmp/scratch-<seq>` on disk and the gauge non-zero would be a
-        // candidate leaving a trace behind, the same class of bug as an
-        // advanced allocation cursor. Cleaned up here, once, so no exit from
-        // the body can forget it.
-        self.cleanup_spill_async().await;
-        self.db
-            .spill_bytes_in_use
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-        outcome
-    }
+mod steps;
+use steps::HeaderInputs;
 
-    /// The commit protocol proper. Split from [`Self::commit`] so that every
+impl<V: Vfs + Clone> WriteTxn<'_, V> {
+    /// The commit protocol proper. Split from [`Self::commit_with`] so that every
     /// early return — and every fallible step added between materialization and
     /// the durable header write — passes through one shared cleanup.
-    #[allow(clippy::too_many_lines)]
-    async fn commit_body(&mut self) -> Result<CommitId> {
+    pub(super) async fn commit_body(
+        &mut self,
+        publication: &mut dyn CommitPublication,
+    ) -> Result<CommitId> {
         debug_assert!(
             self.db.write_lock_satisfied(),
             "page write without held writer lock"
@@ -97,246 +80,48 @@ impl<V: Vfs + Clone> WriteTxn<'_, V> {
         // below (and any added later) can return with nothing to unwind.
         let mut pending = PendingWriterState::capture(&self.guard);
 
-        // ── Materialize all trees first ──────────────────────────────────────
-        // Done before accounting freed pages so every copy-on-write spine free
-        // (which is realized during the flush, not before it) is captured.
-        self.btree.materialize_dirty().await?;
-        self.sync_allocator_to_catalog();
-        self.catalog_tree.materialize_dirty().await?;
-        self.sync_allocator_from_catalog();
-        let new_root = self.btree.root_page_id();
-        let new_catalog_root = self.catalog_tree.root_page_id();
-        pending.next_page_id = self
-            .btree
-            .next_page_id()
-            .max(self.catalog_tree.next_page_id());
+        let (new_root, new_catalog_root) = self.materialize_trees(&mut pending).await?;
+        let hist_freed = self
+            .write_history(&mut pending, new_commit_id, new_root, new_catalog_root)
+            .await?;
+        let plan = self.plan_free_list(hist_freed, new_commit_id);
+        let freed_count = plan.all_freed.len();
 
-        // Commit-history entry (also materialized here). Its frees are never
-        // reader-pinned, so they fold into the free-list like any other.
-        let unix_seconds = crate::clock::unix_seconds();
-        let history_meta = CommitHistoryMeta {
-            active_root_page_id: new_root,
-            catalog_root_page_id: new_catalog_root,
-            free_list_root_page_id: self.guard.free_list_root_page_id,
-            next_page_id: pending.next_page_id,
-            unix_seconds,
-        };
-        // Rows this handle must not keep leave first. A policy that keeps history
-        // then starts a fresh tree holding this commit alone.
-        let mut hist_freed: Vec<u64> = Vec::new();
-        if self.db.history_rows_gone(&self.guard) {
-            hist_freed = self.db.drop_commit_history(&mut pending).await?;
-        }
-        if !self.db.history_disabled() {
-            hist_freed.extend(
-                self.db
-                    .write_commit_history_rows(
-                        &mut pending,
-                        &self.guard,
-                        new_commit_id,
-                        history_meta,
-                    )
-                    .await?,
-            );
-        }
-
-        // ── Account freed and reused pages ───────────────────────────────────
-        // Pages freed by this commit (now live under the *old* root until the
-        // header swaps). Reserved pages 0..=3 are header/spare slots.
-        let all_freed: Vec<u64> = self
-            .btree
-            .drain_freed()
-            .into_iter()
-            .chain(self.catalog_tree.drain_freed())
-            .chain(hist_freed)
-            .filter(|&pid| pid >= 4)
-            .collect();
-        // Pages the allocator reused from the cache this txn — they were free
-        // before, now hold live committed data, so they leave the free-list.
-        // Emptied here rather than mid-session: the trees have all drained, so
-        // nothing can still be banking pages against it.
-        let consumed = self.db.free_page_consumed.take();
-
-        // The scanned window after this commit: its entries minus the ones
-        // reused, kept with their original freeing-commit tag. Every id in
-        // `consumed` came from this window (the allocator cache is loaded from
-        // nowhere else), so filtering here is what discharges the rule that a
-        // recycled page leaves the chain in the same commit that hands it out.
-        let prior_free: Vec<(u64, u64)> = std::mem::take(&mut self.free_set_loaded)
-            .into_iter()
-            .filter(|(_, pid)| !consumed.contains(pid))
-            .collect();
-        let old_chain: Vec<u64> = std::mem::take(&mut self.old_chain_pages);
-        let retained_tail = self.retained_tail;
-
-        // Pages safe to *host* the rewritten chain: only those below the
-        // reclamation floor and not reused — i.e. the remaining contents of the
-        // allocator cache (loaded at begin with exactly the floor-safe pages).
-        // A free-list entry with `cid >= floor` is a page a pinned reader still
-        // sees (it was freed *after* that reader's snapshot), so it must never
-        // be overwritten — only carried forward as an entry.
-        let host_candidates: Vec<u64> = std::mem::take(&mut *self.db.free_page_cache.lock())
-            .into_iter()
-            .filter(|pid| !consumed.contains(pid))
-            .collect();
-
-        // Assemble the new free-list: prior-free pages (kept with their original
-        // freeing-commit tag) plus this commit's data-page frees, tagged with
-        // this commit so the reclamation floor gates them behind any reader that
-        // still sees them.
-        let mut entries: Vec<(u64, u64)> = prior_free;
-        entries.extend(all_freed.iter().map(|&pid| (new_commit_id, pid)));
-
-        // The superseded window pages are writer-only metadata — NO reader
-        // snapshot ever traverses the free-list — so, unlike data-page frees,
-        // they must not be floor-gated by pinned readers. Tag them with the
-        // sentinel commit `0`, which is below every real reclamation floor (real
-        // commit ids start at 1), so the next commit can recycle them regardless
-        // of any long-lived reader. This is crash-safe: the in-session reuse
-        // threshold (`next_page_id` at begin) already prevents reusing them
-        // before this commit's header — the one that supersedes them — is
-        // durable. Without this, a pinned reader keeps the old-chain pages
-        // un-reclaimable, they re-enter the chain as free entries, and the chain
-        // grows by its own size every commit — a feedback loop that eventually
-        // makes one commit exceed the per-commit nonce budget and wedges the
-        // store (and, short of that, is severe write amplification).
-        entries.extend(old_chain.iter().map(|&pid| (CHAIN_METADATA_CID, pid)));
-
-        // The reader-stall policy fires only on entries a live reader is
-        // genuinely holding — those at or above the oldest reader pin. Entries
-        // below it are being recycled and must not count, or an inherited-but-
-        // drainable backlog would spuriously abort a reader on reopen.
-        //
-        // The pin, and not the reclamation floor: the floor also folds in
-        // commit-history retention, and pages retention holds are not pages any
-        // reader abort can release. Counting them would abort readers for
-        // something no reader did, and would tie the cost of this count — which
-        // walks what it reports — to how deep retention runs.
-        //
-        // Evaluated before the chain write so a reject aborts cleanly: it
-        // returns without unwinding because the candidate's advances are held
-        // in `pending` and the shared state still describes the durable header.
-        //
-        // The threshold is defined over the whole chain, which a windowed
-        // rewrite cannot produce on its own: `entries` covers only the scanned
-        // window. The tail supplies the rest from the summary each of its pages
-        // carries — the count stops at the first page whose suffix cannot reach
-        // the pin, since nothing below it can be held. With no live reader
-        // nothing can be, and that is the first page.
-        let tail_stuck = freelist::count_at_or_above_floor(
-            &self.db.pager,
-            self.db.realm_id,
-            retained_tail.head,
-            self.reader_floor,
-        )
-        .await?;
-        let window_stuck = entries
-            .iter()
-            .filter(|(cid, _)| *cid >= self.reader_floor)
-            .count() as u64;
-        self.db
-            .evaluate_stall_policy(tail_stuck.saturating_add(window_stuck))?;
-
-        // Opt-in structural invariant. Run before the free-list rewrite and
-        // durable header swap so a violation cannot publish a commit that the
-        // caller observes as failed. Check every live tree, including commit
-        // history, and keep the strict dangling-pointer walk that detects pages
-        // freed in an earlier commit.
-        //
-        // The freed set is the rewritten window: every page this commit frees,
-        // every page it carries forward from the window, and the window's own
-        // superseded pages. Entries in the retained tail were already checked by
-        // the commit that put them there and are not re-walked, which keeps the
-        // check's cost tied to the same budget as the rewrite it guards.
-        //
-        // No unwind is needed here: the shared writer state still describes the
-        // durable header, and `Drop` discards this candidate's dirty pages, so
-        // the next writer bump-allocates over the pages it abandoned instead of
-        // leaking their ids.
+        self.check_stall_policy(&plan.entries).await?;
         if invariant_checks {
-            let freed = entries.iter().map(|&(_, page_id)| page_id).collect();
-            let roots = [
-                ("data", new_root),
-                ("catalog", new_catalog_root),
-                ("commit-history", pending.commit_history_root_page_id),
-            ];
-            if let Err(violation) = assert_freed_pages_unreachable(
-                self.db,
-                roots,
-                pending.next_page_id,
-                &freed,
+            self.check_freed_invariant(
+                &plan.entries,
+                &pending,
+                new_root,
+                new_catalog_root,
                 new_commit_id,
             )
-            .await
-            {
-                panic!("{violation}");
-            }
+            .await;
         }
-
-        // Rewrite the scanned window, hosting it on the floor-safe pages (the
-        // cache remainder) and bump-allocating only if those run out, then
-        // splice it onto the retained tail. When the window covered the whole
-        // chain `retained_tail` is 0 and this is a full rewrite, exactly as
-        // before.
-        let (new_free_list_root, new_next_page) = freelist::rewrite_chain(
-            &self.db.pager,
-            self.db.realm_id,
-            self.db.page_size,
-            entries,
-            host_candidates,
-            pending.next_page_id,
-            retained_tail,
-        )
-        .await?;
-        pending.next_page_id = new_next_page;
-        // The head's suffix summary covers the whole chain. The head is dirty in
-        // the cache unless the window rewrote no entries. In that case it is the
-        // retained tail, which is one page read.
-        let new_free_list_entries =
-            freelist::count_chain(&self.db.pager, self.db.realm_id, new_free_list_root).await?;
+        let (new_free_list_root, new_free_list_entries) =
+            self.rewrite_free_list(&mut pending, plan).await?;
 
         // ── Flush + header swap ──────────────────────────────────────────────
         self.db.pager.flush_main(self.db.realm_id).await?;
 
-        let new_next = pending.next_page_id;
         // Read the A/B cursor after the flush above: sealing those pages may
         // have refreshed the anchor, which moves the slot this commit supersedes.
         let header_cursor = self.db.pager.header_cursor()?;
         let new_seq = header_cursor.next_seq()?;
-        let counter_anchor = self.db.pager.pending_anchor();
-
-        let mut catalog_root_bytes = [0u8; 16];
-        catalog_root_bytes[..8].copy_from_slice(&new_catalog_root.to_le_bytes());
-        catalog_root_bytes[8..].copy_from_slice(&new_commit_id.to_le_bytes());
-
         let (policy_tag, policy_value) =
             encode_retain_policy(&self.db.options.commit_history_retain);
-
-        let fields = MainDbHeaderFields {
-            format_version: crate::pager::structural_header::MAIN_FORMAT_VERSION,
-            cipher_id: self.db.cipher_id.as_byte(),
-            page_size_log2: page_size_log2(self.db.page_size)?,
-            flags: self.db.header_flags,
-            file_id: self.db.file_id,
-            kek_salt: self.db.kek_salt,
-            mk_epoch: self.db.mk_epoch.load(std::sync::atomic::Ordering::SeqCst),
-            seq: new_seq,
-            active_root_page_id: new_root,
-            active_root_txn_id: new_commit_id,
-            counter_anchor,
-            commit_id: CommitId(new_commit_id),
-            free_list_root: encode_free_list_root(new_free_list_root),
-            catalog_root: catalog_root_bytes,
-            apply_journal_root_page_id: 0,
-            apply_journal_root_version: 0,
-            commit_history_root_page_id: pending.commit_history_root_page_id,
-            commit_history_root_version: pending.commit_history_root_version,
-            restore_mode: self.guard.restore_mode,
-            next_page_id: new_next,
-            commit_retain_policy_tag: policy_tag,
-            commit_retain_policy_value: policy_value,
-            realm_id: self.db.realm_id,
+        let inputs = HeaderInputs {
+            new_commit_id,
+            new_root,
+            new_catalog_root,
+            new_free_list_root,
+            new_seq,
+            counter_anchor: self.db.pager.pending_anchor(),
+            new_next: pending.next_page_id,
+            policy_tag,
+            policy_value,
         };
+        let fields = self.main_header_fields(&pending, &inputs)?;
 
         let hk_clone = { self.db.hk.read().clone() };
         // A drop or a header error from here to publication poisons the handle.
@@ -345,15 +130,11 @@ impl<V: Vfs + Clone> WriteTxn<'_, V> {
         // Every earlier drop stays a plain abort.
         let db = self.db;
         let publish = db.arm_durable_publish(CommitId(new_commit_id));
-        let new_slot = match commit_header(
-            &*self.db.vfs,
-            &self.db.main_db_path,
-            &hk_clone,
-            &fields,
-            header_cursor.slot,
-            self.db.page_size,
-        )
-        .await
+        let new_slot = match self
+            .db
+            .pager
+            .commit_main_header(&hk_clone, &fields, header_cursor.slot)
+            .await
         {
             Ok(slot) => slot,
             Err(error) => return Err(publish.header_write_failed(error)),
@@ -371,22 +152,16 @@ impl<V: Vfs + Clone> WriteTxn<'_, V> {
         // become shared: everything up to here could still have refused the
         // commit, and a refusal must leave nothing behind.
         pending.publish(&mut self.guard);
-        self.guard.root_page_id = new_root;
-        self.guard.latest_commit_id = new_commit_id;
-        self.guard.catalog_root_page_id = new_catalog_root;
-        self.guard.catalog_root_txn_id = new_commit_id;
-        self.guard.free_list_root_page_id = new_free_list_root;
-        self.guard.free_list_entries = Some(new_free_list_entries);
-        // A later header that is not a commit repeats these. A stale tag there
-        // either marks maintained rows as abandoned or hides abandoned ones.
-        self.guard.commit_retain_policy_tag = policy_tag;
-        self.guard.commit_retain_policy_value = policy_value;
+        self.record_commit(&inputs, new_free_list_entries);
         self.committed_or_aborted = true;
 
         // Black box: record the commit + how many pages it freed into the
         // flight recorder. Freeing commits are the operations most implicated
         // in page recycling, so this trail is what a corruption report needs.
-        crate::diag::committed(new_commit_id, all_freed.len());
+        crate::diag::committed(new_commit_id, freed_count);
+
+        // The armed `publish` guard poisons the handle if this hook unwinds.
+        publication.after_durable(CommitId(new_commit_id));
 
         // Reader admission is closed here, for publication only. It stays open
         // for the body of the transaction: every commit a reader can newly pin
@@ -397,8 +172,9 @@ impl<V: Vfs + Clone> WriteTxn<'_, V> {
             .finish_durable_commit(
                 &self.guard,
                 CommitId(new_commit_id),
-                counter_anchor,
+                inputs.counter_anchor,
                 &self.pending_segments,
+                Some(publication),
             )
             .await
             .is_err()
@@ -422,109 +198,30 @@ impl<V: Vfs + Clone> WriteTxn<'_, V> {
     }
 }
 
-#[derive(Debug)]
-enum FreedPageInvariantViolation {
-    Dangling {
-        commit_id: u64,
-        tree_name: &'static str,
-        root: u64,
-        description: String,
-    },
-    Traversal {
-        commit_id: u64,
-        tree_name: &'static str,
-        root: u64,
-        error: PagedbError,
-    },
-    ReachableFreed {
-        commit_id: u64,
-        page_id: u64,
-    },
-}
-
-impl std::fmt::Display for FreedPageInvariantViolation {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Dangling {
-                commit_id,
-                tree_name,
-                root,
-                description,
-            } => write!(
-                formatter,
-                "PAGEDB INVARIANT VIOLATED: commit {commit_id} \
-                 {tree_name}_root={root}: {description}"
-            ),
-            Self::Traversal {
-                commit_id,
-                tree_name,
-                root,
-                error,
-            } => write!(
-                formatter,
-                "PAGEDB INVARIANT VIOLATED: commit {commit_id} could not traverse the \
-                 new {tree_name} tree rooted at page {root}: {error}"
-            ),
-            Self::ReachableFreed { commit_id, page_id } => write!(
-                formatter,
-                "PAGEDB INVARIANT VIOLATED: commit {commit_id} freed page {page_id}, but it is \
-                 still reachable from the new data/catalog/history roots"
-            ),
-        }
-    }
-}
-
-/// Reject a candidate commit that would free a page still reachable from any
-/// of its live trees, or whose live trees cannot be authenticated and decoded.
+/// Pages this commit can overwrite with a blank `Free` page.
 ///
-/// Each root is walked twice, and the two walks are not redundant.
-/// `find_dangling` selects a node's decoder from the node body's own header
-/// byte and reports the first bad *pointer* with its parent, which is what
-/// localizes a use-after-free. `collect_all_page_ids` selects the decoder from
-/// the *authenticated* envelope kind, so it also catches a page whose envelope
-/// and body disagree — invisible to the first walk — and its error must be
-/// propagated rather than dropped, or the freed-set check below would pass
-/// merely because the reachable set came back short.
-async fn assert_freed_pages_unreachable<V: Vfs + Clone>(
-    db: &super::super::db::Db<V>,
-    roots: [(&'static str, u64); 3],
-    next_page_id: u64,
-    freed: &HashSet<u64>,
-    commit_id: u64,
-) -> std::result::Result<(), FreedPageInvariantViolation> {
-    let mut reachable = std::collections::BTreeSet::new();
-    for (tree_name, root) in roots.into_iter().filter(|(_, root)| *root != 0) {
-        let tree = crate::btree::BTree::open(
-            db.pager.clone(),
-            db.realm_id,
-            root,
-            next_page_id,
-            db.page_size,
-        );
-        if let Some(description) = tree.find_dangling().await {
-            return Err(FreedPageInvariantViolation::Dangling {
-                commit_id,
-                tree_name,
-                root,
-                description,
-            });
-        }
-        tree.collect_all_page_ids(&mut reachable)
-            .await
-            .map_err(|error| FreedPageInvariantViolation::Traversal {
-                commit_id,
-                tree_name,
-                root,
-                error,
-            })?;
-    }
-
-    for page_id in reachable {
-        if freed.contains(&page_id) {
-            return Err(FreedPageInvariantViolation::ReachableFreed { commit_id, page_id });
-        }
-    }
-    Ok(())
+/// Two sets qualify, and no reader, retained root, or durable header names
+/// either:
+/// - `host_candidates`: free pages below the reclamation floor that this
+///   commit did not reuse. The chain rewrite hosts itself on the same pages.
+/// - Pages this commit frees that were never named by the durable header. Each
+///   one was bump-allocated at or past `reuse_threshold` or drawn from the
+///   allocator cache. The trees recycle them in-session on the same proof.
+///
+/// A page this commit frees below `reuse_threshold` and not drawn from the
+/// cache is still live under the durable header. It waits for a later commit,
+/// which finds it below the floor in its scanned window.
+fn scrub_safe_pages(
+    host_candidates: &[u64],
+    all_freed: &[u64],
+    reuse_threshold: u64,
+    consumed: &FxHashSet<u64>,
+) -> HashSet<u64> {
+    let in_session = all_freed
+        .iter()
+        .copied()
+        .filter(|page_id| *page_id >= reuse_threshold || consumed.contains(page_id));
+    host_candidates.iter().copied().chain(in_session).collect()
 }
 
 fn page_size_log2(page_size: usize) -> Result<u8> {
@@ -554,6 +251,9 @@ mod tests {
     use std::process::Command;
     use std::sync::Arc;
 
+    use super::super::freed_invariant::{
+        FreedPageInvariantViolation, assert_freed_pages_unreachable,
+    };
     use super::*;
     use crate::OpenOptions;
     use crate::pager::PageKind;

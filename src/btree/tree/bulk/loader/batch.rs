@@ -91,7 +91,7 @@ async fn append_record<V: crate::vfs::Vfs>(
     let cost = leaf_record_cost(key.len(), &stored)?;
     let projected = projected_encoded_size(loader, &key, cost)?;
     if projected > loader.body_cap && !loader.leaf_records.is_empty() {
-        loader.close_leaf(true).await?;
+        loader.close_leaf().await?;
     }
     // `leaf_used` tracks the uncompressed representation. The fit check
     // subtracts the exact shared-prefix saving using the first and newest
@@ -195,6 +195,7 @@ mod tests {
             dek_lru_capacity: 16,
             observer_retry_count: 0,
             metrics_enabled: true,
+            secure_delete: false,
         };
         let pager = Arc::new(Pager::open(MemVfs::new(), mk, config).await.unwrap());
         BTree::open(pager, RealmId::new([1; 16]), 0, 4, PAGE)

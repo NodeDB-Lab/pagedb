@@ -150,13 +150,17 @@ pub struct RootPageInfo {
 }
 
 /// Read the root page of an overflow chain (`PageKind::OverflowRoot`).
+///
+/// `bound` is the commit a snapshot read is pinned at, as in
+/// [`Pager::read_main_page_at`]. `None` reads every birth.
 pub async fn read_root_page<V: Vfs>(
     pager: &Pager<V>,
     realm_id: RealmId,
     root_page_id: u64,
+    bound: Option<u64>,
 ) -> Result<RootPageInfo> {
     let guard = pager
-        .read_main_page(root_page_id, realm_id, PageKind::OverflowRoot)
+        .read_main_page_at(root_page_id, realm_id, PageKind::OverflowRoot, bound)
         .await?;
     let body = guard.body();
     let (refcount, next, data) = decode_overflow_root(&body)?;
@@ -257,7 +261,7 @@ pub async fn release<V: Vfs>(
     new_page_id: u64,
 ) -> Result<ReleaseResult> {
     let page_size = pager.page_size();
-    let info = read_root_page(pager, realm_id, root_page_id).await?;
+    let info = read_root_page(pager, realm_id, root_page_id, None).await?;
 
     if info.refcount <= 1 {
         // Collect entire chain.
@@ -289,11 +293,13 @@ pub async fn release<V: Vfs>(
 }
 
 /// Read a value's overflow chain via the Pager. Follows `next` pointers until 0.
+/// Every page checks its birth against `bound`, as in [`read_root_page`].
 pub async fn read_chain<V: Vfs>(
     pager: &Pager<V>,
     realm_id: RealmId,
     root_page_id: u64,
     total_len: u64,
+    bound: Option<u64>,
 ) -> Result<Vec<u8>> {
     let total_len = usize::try_from(total_len)
         .ok()
@@ -303,7 +309,7 @@ pub async fn read_chain<V: Vfs>(
     // any chain page has been authenticated. Grow only as bytes are verified.
     let mut out: Vec<u8> = Vec::with_capacity(total_len.min(pager.page_size()));
 
-    let info = read_root_page(pager, realm_id, root_page_id).await?;
+    let info = read_root_page(pager, realm_id, root_page_id, bound).await?;
     if info.root_data.len() > total_len {
         return Err(PagedbError::overflow_body_malformed(
             "chain.assembled_length",
@@ -318,7 +324,7 @@ pub async fn read_chain<V: Vfs>(
             return Err(PagedbError::overflow_chain_cycle(root_page_id, next));
         }
         let guard = pager
-            .read_main_page(next, realm_id, PageKind::Overflow)
+            .read_main_page_at(next, realm_id, PageKind::Overflow, bound)
             .await?;
         let body = guard.body();
         let (n, data) = decode_overflow(&body)?;
@@ -349,7 +355,8 @@ pub async fn read_chain<V: Vfs>(
 /// chain is still walked from the root, because pages are linked and not
 /// indexed, so skipping to a far offset reads the pages it passes but keeps
 /// none of them. A range past the end is clamped, so an empty result means
-/// `offset` is at or past `total_len`.
+/// `offset` is at or past `total_len`. Births check against `bound`, as in
+/// [`read_root_page`].
 pub async fn read_chain_range<V: Vfs>(
     pager: &Pager<V>,
     realm_id: RealmId,
@@ -357,6 +364,7 @@ pub async fn read_chain_range<V: Vfs>(
     total_len: u64,
     offset: u64,
     len: u64,
+    bound: Option<u64>,
 ) -> Result<Vec<u8>> {
     let total_len = usize::try_from(total_len)
         .ok()
@@ -376,7 +384,7 @@ pub async fn read_chain_range<V: Vfs>(
     // Bytes of the chain already walked past, so a page's slice can be placed
     // without knowing its index.
     let mut consumed = 0usize;
-    let info = read_root_page(pager, realm_id, root_page_id).await?;
+    let info = read_root_page(pager, realm_id, root_page_id, bound).await?;
     let mut chunk: Vec<u8> = info.root_data;
     let mut next = info.next;
     let mut seen = BTreeSet::from([root_page_id]);
@@ -398,7 +406,7 @@ pub async fn read_chain_range<V: Vfs>(
             return Err(PagedbError::overflow_chain_cycle(root_page_id, next));
         }
         let guard = pager
-            .read_main_page(next, realm_id, PageKind::Overflow)
+            .read_main_page_at(next, realm_id, PageKind::Overflow, bound)
             .await?;
         let body = guard.body();
         let (n, data) = decode_overflow(&body)?;
@@ -422,7 +430,7 @@ pub async fn collect_chain<V: Vfs>(
 ) -> Result<Vec<u64>> {
     let mut out = vec![root_page_id];
     let mut seen = BTreeSet::from([root_page_id]);
-    let info = read_root_page(pager, realm_id, root_page_id).await?;
+    let info = read_root_page(pager, realm_id, root_page_id, None).await?;
     let mut next = info.next;
     while next != 0 {
         if !seen.insert(next) {
@@ -469,6 +477,7 @@ mod tests {
             dek_lru_capacity: 16,
             observer_retry_count: 0,
             metrics_enabled: true,
+            secure_delete: false,
         };
         Arc::new(Pager::open(MemVfs::new(), mk, cfg).await.unwrap())
     }
@@ -494,10 +503,10 @@ mod tests {
 
     #[test]
     fn capacity_4k_page() {
-        // chain: 4096 - 40 - 12 = 4044
-        assert_eq!(overflow_page_capacity(4096), 4044);
-        // root: 4096 - 40 - 16 = 4040
-        assert_eq!(overflow_root_capacity(4096), 4040);
+        // chain: 4096 - 48 - 12 = 4036
+        assert_eq!(overflow_page_capacity(4096), 4036);
+        // root: 4096 - 48 - 16 = 4032
+        assert_eq!(overflow_root_capacity(4096), 4032);
     }
 
     async fn cyclic_chain(pager: &Pager<MemVfs>, root_page_id: u64, chain_page_id: u64) {
@@ -527,7 +536,7 @@ mod tests {
             .await
             .unwrap();
 
-        let error = read_chain(&pager, TEST_REALM, root_page_id, u64::MAX)
+        let error = read_chain(&pager, TEST_REALM, root_page_id, u64::MAX, None)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -547,7 +556,7 @@ mod tests {
             .await
             .unwrap();
 
-        let error = read_chain(&pager, TEST_REALM, root_page_id, 1)
+        let error = read_chain(&pager, TEST_REALM, root_page_id, 1, None)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -562,7 +571,7 @@ mod tests {
         cyclic_chain(&pager, 44, 45).await;
         let error = tokio::time::timeout(
             Duration::from_secs(1),
-            read_chain(&pager, TEST_REALM, 44, 0),
+            read_chain(&pager, TEST_REALM, 44, 0, None),
         )
         .await
         .expect("cycle detection should return before the timeout")

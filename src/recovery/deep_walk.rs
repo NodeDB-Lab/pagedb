@@ -15,7 +15,7 @@ use crate::btree::overflow;
 use crate::catalog::codec::{Catalog, SegmentMeta};
 use crate::crypto::aad::{Aad, AadFields, MAIN_DB_SEGMENT_ID};
 use crate::errors::PagedbError;
-use crate::pager::format::data_page::extract_page_header_ids;
+use crate::pager::format::data_page::{extract_page_birth, extract_page_header_ids};
 use crate::pager::format::page_kind::PageKind;
 use crate::pager::page_space::{FIRST_ALLOCATABLE_PAGE_ID, is_reserved, page_offset};
 use crate::pager::{PageGuard, Pager};
@@ -354,7 +354,9 @@ pub async fn run_deep_walk<V: Vfs + Clone>(db: &Db<V>) -> Result<DeepWalkReport>
         }
 
         // Extract cipher_id and epoch from the page header.
-        let Ok((on_disk_cipher_id, on_disk_epoch)) = extract_page_header_ids(&buf) else {
+        let (Ok((on_disk_cipher_id, on_disk_epoch)), Ok(on_disk_birth)) =
+            (extract_page_header_ids(&buf), extract_page_birth(&buf))
+        else {
             report.page_issues.push(PageIssue {
                 page_id,
                 description: "unreadable page header (cipher_id / epoch extraction failed)"
@@ -378,6 +380,7 @@ pub async fn run_deep_walk<V: Vfs + Clone>(db: &Db<V>) -> Result<DeepWalkReport>
                     page_id,
                     realm_id,
                     segment_id: MAIN_DB_SEGMENT_ID,
+                    birth: on_disk_birth,
                 });
                 // The key this page's own envelope names. Deriving under the
                 // active key caches a wrong cipher for the page's epoch in the
@@ -579,6 +582,7 @@ async fn check_segment<V: Vfs + Clone>(
                     page_id,
                     realm_id: meta.realm_id,
                     segment_id: meta.segment_id,
+                    birth: crate::crypto::aad::NO_BIRTH,
                 });
                 let mut lru = pager.dek_lru().lock();
                 let cipher_res = lru.get_or_derive(
@@ -888,7 +892,7 @@ async fn diagnose_overflow_chain<V: Vfs + Clone>(
     }
 
     let mut seen = BTreeSet::from([root]);
-    let root_info = match overflow::read_root_page(&db.pager, db.realm_id, root).await {
+    let root_info = match overflow::read_root_page(&db.pager, db.realm_id, root, None).await {
         Ok(info) => info,
         Err(error) => {
             report.page_issues.push(PageIssue {
@@ -1033,7 +1037,7 @@ mod tests {
         let root_page_id = db.writer.lock().await.root_page_id;
         let overflow_root_page_id = sole_overflow_root(&db, root_page_id).await;
 
-        let root_info = overflow::read_root_page(&db.pager, REALM, overflow_root_page_id)
+        let root_info = overflow::read_root_page(&db.pager, REALM, overflow_root_page_id, None)
             .await
             .unwrap();
         assert_ne!(root_info.next, 0);

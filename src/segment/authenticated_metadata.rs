@@ -360,6 +360,7 @@ async fn collect_and_decode_index_page<V: Vfs + Clone>(
         page_id,
         realm_id: context.meta.realm_id,
         segment_id: context.meta.segment_id,
+        birth: crate::crypto::aad::NO_BIRTH,
     });
     let mut lru = context.pager.dek_lru().lock();
     let cipher = lru.get_or_derive(

@@ -214,18 +214,30 @@ async fn overwrite_leaf_holding<V: crate::vfs::Vfs + Clone>(
     panic!("setup error: no leaf at {commit:?} holds value {value}");
 }
 
-/// A reader at the commit gets the overwritten bytes with no error.
-async fn assert_row_reads_overwritten_bytes<V: crate::vfs::Vfs + Clone>(
+/// A reader at the commit meets the overwritten page. The page carries the
+/// birth of a later commit, so the read returns `PageNewerThanSnapshot` and
+/// never the overwritten bytes.
+async fn assert_row_reports_the_overwrite<V: crate::vfs::Vfs + Clone>(
     db: &Db<V>,
     commit: CommitId,
 ) {
     let reader = db.begin_read_at(commit).await.unwrap();
-    let mut found = false;
+    let mut reported = false;
     for index in 0..KEYS {
-        let value = reader.get(&key(index)).await.unwrap();
-        found |= value.as_deref() == Some(OVERWRITTEN.as_slice());
+        match reader.get(&key(index)).await {
+            Err(PagedbError::PageNewerThanSnapshot { pinned, .. }) => {
+                assert_eq!(pinned, commit);
+                reported = true;
+            }
+            Ok(value) => assert_ne!(
+                value.as_deref(),
+                Some(OVERWRITTEN.as_slice()),
+                "key {index} read the overwritten bytes"
+            ),
+            Err(error) => panic!("key {index}: {error:?}"),
+        }
     }
-    assert!(found, "setup error: no key reads the overwritten bytes");
+    assert!(reported, "setup error: no key reaches the overwritten page");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -235,7 +247,7 @@ async fn an_overwritten_page_prunes_its_row_and_every_older_row_at_the_next_appl
 
     let stale_value = fixture.values[1];
     overwrite_leaf_holding(&fixture.follower, fixture.commits[1], stale_value).await;
-    assert_row_reads_overwritten_bytes(&fixture.follower, fixture.commits[1]).await;
+    assert_row_reports_the_overwrite(&fixture.follower, fixture.commits[1]).await;
 
     let later_value = fixture.apply_next().await;
     assert_ne!(live_value, later_value);
@@ -261,7 +273,7 @@ async fn the_newest_row_is_bounded_by_the_live_root_and_leaves_with_every_older_
 
     let stale_value = fixture.values[2];
     overwrite_leaf_holding(&fixture.follower, fixture.commits[2], stale_value).await;
-    assert_row_reads_overwritten_bytes(&fixture.follower, fixture.commits[2]).await;
+    assert_row_reports_the_overwrite(&fixture.follower, fixture.commits[2]).await;
 
     fixture.apply_next().await;
 
@@ -339,7 +351,7 @@ async fn a_deep_walk_names_the_stale_row_and_changes_nothing() {
         history_root,
         "the walk moved the history"
     );
-    assert_row_reads_overwritten_bytes(&fixture.follower, fixture.commits[1]).await;
+    assert_row_reports_the_overwrite(&fixture.follower, fixture.commits[1]).await;
     fixture.assert_row_reads_its_value(0).await;
 }
 
@@ -398,7 +410,7 @@ async fn a_rekeyed_store_reports_inconclusive_and_the_check_prunes_nothing() {
 
     db.rekey_db(KEK, 2).await.unwrap();
 
-    assert_row_reads_overwritten_bytes(&db, commits[1]).await;
+    assert_row_reports_the_overwrite(&db, commits[1]).await;
     assert!(db.begin_read_at(commits[0]).await.is_ok());
 }
 
@@ -429,7 +441,7 @@ async fn a_follower_restored_from_a_rekeyed_store_prunes_nothing_from_the_check(
         .unwrap();
     follower.apply_incremental(&delta_dir).await.unwrap();
 
-    assert_row_reads_overwritten_bytes(&follower, commits[0]).await;
+    assert_row_reports_the_overwrite(&follower, commits[0]).await;
 }
 
 /// The `PlaintextMac` tag does not cover the nonce, so a counter is unproved.

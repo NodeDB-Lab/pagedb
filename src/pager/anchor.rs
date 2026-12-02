@@ -31,9 +31,8 @@ use crate::Result;
 use crate::crypto::keys::DerivedKey;
 use crate::errors::PagedbError;
 use crate::pager::format::structural_header::decode_main_db_header;
-use crate::pager::header::{ActiveSlot, commit_header, read_header_slot};
-use crate::vfs::Vfs;
-use crate::vfs::types::OpenMode;
+use crate::pager::header::{ActiveSlot, commit_header_on, read_header_slot};
+use crate::vfs::VfsFile;
 
 /// Interruption points on the nonce-anchor durability path.
 ///
@@ -85,16 +84,15 @@ pub(crate) struct LiveHeader {
     pub cursor: HeaderCursor,
 }
 
-/// Rewrite the header at `path` with `anchor` and nothing else changed, into the
-/// slot the A/B protocol says is next. Returns the cursor describing the header
-/// now authoritative.
+/// Rewrite the header on `file` with `anchor` and nothing else changed, into
+/// the slot the A/B protocol says is next. Returns the cursor describing the
+/// header now authoritative.
 ///
 /// The current fields are read back from the authoritative slot rather than
 /// rebuilt from writer state: "leave every other field exactly as it is" is only
 /// literally true if the bytes come from the header being replaced.
-pub(crate) async fn refresh_anchor<V: Vfs>(
-    vfs: &V,
-    path: &str,
+pub(crate) async fn refresh_anchor_on<F: VfsFile + ?Sized>(
+    file: &mut F,
     hk: &DerivedKey,
     cursor: HeaderCursor,
     anchor: u64,
@@ -104,10 +102,8 @@ pub(crate) async fn refresh_anchor<V: Vfs>(
         .map_err(|_| PagedbError::arithmetic_overflow("header page size"))?;
     let offset = cursor.slot.page_id().saturating_mul(page_size_u64);
 
-    let mut file = vfs.open(path, OpenMode::Read).await?;
     let mut buf = vec![0u8; page_size];
-    read_header_slot(&mut file, offset, &mut buf).await?;
-    drop(file);
+    read_header_slot(file, offset, &mut buf).await?;
 
     let mut fields = decode_main_db_header(&buf, hk, page_size)?;
     if anchor < fields.counter_anchor {
@@ -121,7 +117,7 @@ pub(crate) async fn refresh_anchor<V: Vfs>(
     fields.counter_anchor = anchor;
     fields.seq = cursor.next_seq()?;
 
-    let slot = commit_header(vfs, path, hk, &fields, cursor.slot, page_size).await?;
+    let slot = commit_header_on(file, hk, &fields, cursor.slot, page_size).await?;
     Ok(HeaderCursor {
         slot,
         seq: fields.seq,

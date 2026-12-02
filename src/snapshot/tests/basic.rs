@@ -5248,6 +5248,10 @@ impl VfsFile for HeaderFaultFile {
         self.inner.sync().await
     }
 
+    async fn sync_data(&mut self) -> crate::Result<()> {
+        self.inner.sync_data().await
+    }
+
     async fn truncate(&mut self, len: u64) -> crate::Result<()> {
         self.inner.truncate(len).await
     }

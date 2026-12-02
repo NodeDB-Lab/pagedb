@@ -64,6 +64,7 @@ impl<V: Vfs + Clone> Db<V> {
         previous: &WriterState,
         new_commit_id: u64,
         meta: CommitHistoryMeta,
+        reuse_threshold: u64,
     ) -> Result<Vec<u64>> {
         let mut freed = Vec::new();
         if state.commit_history_root_page_id != 0 && previous.latest_commit_id != 0 {
@@ -84,12 +85,17 @@ impl<V: Vfs + Clone> Db<V> {
                     unix_seconds: meta.unix_seconds,
                 };
                 freed = self
-                    .write_commit_history_entry(state, previous.latest_commit_id, row)
+                    .write_commit_history_entry(
+                        state,
+                        previous.latest_commit_id,
+                        row,
+                        reuse_threshold,
+                    )
                     .await?;
             }
         }
         freed.extend(
-            self.write_commit_history_entry(state, new_commit_id, meta)
+            self.write_commit_history_entry(state, new_commit_id, meta, reuse_threshold)
                 .await?,
         );
         Ok(freed)
@@ -110,22 +116,26 @@ impl<V: Vfs + Clone> Db<V> {
     /// is fallible at several points and runs long before the header that
     /// would make its new root durable, so a commit that never publishes must
     /// leave the shared state naming the old root. See [`PendingWriterState`].
+    ///
+    /// `reuse_threshold` is the in-session reuse threshold for the index's own
+    /// pages. `WriteTxn::begin` chooses it for each commit.
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn write_commit_history_entry(
         &self,
         state: &mut PendingWriterState,
         new_commit_id: u64,
         meta: CommitHistoryMeta,
+        reuse_threshold: u64,
     ) -> Result<Vec<u64>> {
-        let min_pinned = {
-            let readers = self.tracked_readers.lock();
-            readers.iter().map(|r| r.commit_id.0).min()
-        };
+        let min_pinned = self.oldest_tracked_pin();
 
-        // The commit-history tree is not part of any reader's pinned snapshot
-        // (readers track the data and catalog roots, never the history root), so
-        // every page its copy-on-write/prune frees is immediately reusable
-        // in-session — hence the zero reuse threshold.
+        // No pinned snapshot of this handle names the commit-history tree
+        // (its readers track the data and catalog roots, never the history
+        // root). With a zero threshold every page its copy-on-write or prune
+        // frees is reusable in-session. An observer reads the tree its own
+        // header names, so a live observer raises the threshold to the
+        // session-start cursor. The durable tree then stays whole, and its
+        // frees wait on the free list behind the observer's pin.
         //
         // Sharing the allocator cache is a one-way street: this tree *draws*
         // from it (recording each draw in the consumed sink, which is what
@@ -140,7 +150,7 @@ impl<V: Vfs + Clone> Db<V> {
             state.next_page_id,
             self.page_size,
             crate::btree::PageSource::new(
-                0,
+                reuse_threshold,
                 self.free_page_cache.clone(),
                 &self.free_page_consumed,
             ),

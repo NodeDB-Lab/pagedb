@@ -14,6 +14,7 @@ mod tests;
 
 // `pub` here is crate-scoped in effect: the `pager` module itself is
 // `pub(crate)`, so none of these escape the crate.
+pub(crate) use core::BirthScope;
 pub use core::{PageGuard, Pager, PagerConfig};
 // The format submodules are `pub(crate)`, so re-exporting the modules
 // themselves has to match — a `pub use` of a crate-public module is rejected

@@ -216,13 +216,76 @@ impl From<HeaderWriteError> for PagedbError {
     }
 }
 
-/// Commit a new header. Writes `fields` into the *inactive* slot (toggle of
-/// `previous`), fsyncs, and returns the new active slot.
+struct EncodedHeader {
+    next: ActiveSlot,
+    offset: u64,
+    bytes: Vec<u8>,
+}
+
+impl EncodedHeader {
+    fn prepare(
+        hk: &DerivedKey,
+        fields: &MainDbHeaderFields,
+        previous: ActiveSlot,
+        page_size: usize,
+    ) -> std::result::Result<Self, HeaderWriteError> {
+        let next = previous.other();
+        let bytes =
+            encode_main_db_header(fields, hk, page_size).map_err(HeaderWriteError::NotStarted)?;
+        let offset = u64::try_from(page_size)
+            .ok()
+            .map(|s| next.page_id().saturating_mul(s))
+            .ok_or_else(|| PagedbError::Io(std::io::Error::other("offset arithmetic overflow")))
+            .map_err(HeaderWriteError::NotStarted)?;
+        Ok(Self {
+            next,
+            offset,
+            bytes,
+        })
+    }
+
+    async fn write_and_sync<F: VfsFile + ?Sized>(
+        &self,
+        file: &mut F,
+    ) -> std::result::Result<ActiveSlot, HeaderWriteError> {
+        write_all_at(file, self.offset, &self.bytes)
+            .await
+            .map_err(HeaderWriteError::OutcomeUnknown)?;
+        file.sync_data()
+            .await
+            .map_err(HeaderWriteError::OutcomeUnknown)?;
+        // No `sync_dir` here: a header rewrite is a data write to an existing,
+        // already-durable inode (main.db). Architecture §883 requires `sync_dir`
+        // only after rename/remove/create, none of which happen on the commit
+        // path. (Initial create of main.db is sync_dir'd at open time.)
+        Ok(self.next)
+    }
+}
+
+/// Commit a new header onto an already-open writable `file` handle. Writes
+/// `fields` into the *inactive* slot (toggle of `previous`), data-syncs, and
+/// returns the new active slot.
 ///
 /// `fields.seq` must be strictly greater than the value in the slot it
 /// supersedes — that is the caller's responsibility (typically `prev_seq +
-/// 1`). The header layer does not bump `seq` automatically because the
-/// transaction layer owns sequencing.
+/// 1`). Both A/B slots are pre-allocated fixed-size overwrites, so `sync_data`
+/// suffices.
+pub async fn commit_header_on<F: VfsFile + ?Sized>(
+    file: &mut F,
+    hk: &DerivedKey,
+    fields: &MainDbHeaderFields,
+    previous: ActiveSlot,
+    page_size: usize,
+) -> std::result::Result<ActiveSlot, HeaderWriteError> {
+    let encoded = EncodedHeader::prepare(hk, fields, previous, page_size)?;
+    encoded.write_and_sync(file).await
+}
+
+/// Commit a new header by opening `path` in `OpenMode::ReadWrite`. Used on
+/// cold-create or scratch-image paths where no cached pager handle exists yet.
+///
+/// Writes `fields` into the *inactive* slot (toggle of `previous`), data-syncs,
+/// and returns the new active slot.
 ///
 /// The error says whether any byte can have reached the file. A caller that needs
 /// only the cause converts it to [`PagedbError`] with `?`.
@@ -234,27 +297,12 @@ pub async fn commit_header<V: Vfs>(
     previous: ActiveSlot,
     page_size: usize,
 ) -> std::result::Result<ActiveSlot, HeaderWriteError> {
-    let next = previous.other();
-    let bytes =
-        encode_main_db_header(fields, hk, page_size).map_err(HeaderWriteError::NotStarted)?;
-    let offset = u64::try_from(page_size)
-        .ok()
-        .map(|s| next.page_id().saturating_mul(s))
-        .ok_or_else(|| PagedbError::Io(std::io::Error::other("offset arithmetic overflow")))
-        .map_err(HeaderWriteError::NotStarted)?;
+    let encoded = EncodedHeader::prepare(hk, fields, previous, page_size)?;
     let mut f = vfs
         .open(path, OpenMode::ReadWrite)
         .await
         .map_err(HeaderWriteError::NotStarted)?;
-    write_all_at(&mut f, offset, &bytes)
-        .await
-        .map_err(HeaderWriteError::OutcomeUnknown)?;
-    f.sync().await.map_err(HeaderWriteError::OutcomeUnknown)?;
-    // No `sync_dir` here: a header rewrite is a data write to an existing,
-    // already-durable inode (main.db). Architecture §883 requires `sync_dir`
-    // only after rename/remove/create, none of which happen on the commit
-    // path. (Initial create of main.db is sync_dir'd at open time.)
-    Ok(next)
+    encoded.write_and_sync(&mut f).await
 }
 
 #[cfg(test)]

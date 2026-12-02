@@ -55,14 +55,6 @@ pub struct BulkLoader<'a, V: Vfs> {
     /// Records of the leaf under construction, and the body bytes they occupy.
     leaf_records: Vec<(Vec<u8>, LeafValue)>,
     leaf_used: usize,
-    /// Page id already reserved for the leaf under construction. Taken when the
-    /// previous leaf was written so that leaf's right-sibling link could name
-    /// it: ids are drawn from the same allocator overflow chains use, so the
-    /// next leaf's id cannot be predicted and must exist before the current one
-    /// is encoded. Never more than one leaf ahead.
-    leaf_page_id: Option<u64>,
-    /// Page id of the last leaf written, for the next leaf's left-sibling link.
-    left_sibling: u64,
     leaf_count: u64,
     /// Page id of the first leaf written; the root when it is also the only one.
     first_leaf_page_id: u64,
@@ -81,8 +73,6 @@ impl<'a, V: Vfs> BulkLoader<'a, V> {
             last_key: None,
             leaf_records: Vec::new(),
             leaf_used: node::HEADER_LEN,
-            leaf_page_id: None,
-            left_sibling: 0,
             leaf_count: 0,
             first_leaf_page_id: 0,
             levels: Vec::new(),
@@ -118,7 +108,7 @@ impl<'a, V: Vfs> BulkLoader<'a, V> {
     /// the tree. An empty input leaves the tree empty.
     pub async fn finish(mut self) -> Result<()> {
         if !self.leaf_records.is_empty() {
-            self.close_leaf(false).await?;
+            self.close_leaf().await?;
         }
         if self.leaf_count == 0 {
             return Ok(());
@@ -156,36 +146,24 @@ impl<'a, V: Vfs> BulkLoader<'a, V> {
     /// Write the leaf under construction and hand its `(page_id, first key)` to
     /// the level above.
     ///
-    /// When more records follow, the next leaf's page id is reserved *before*
-    /// this leaf is encoded, because this leaf's right-sibling link has to name
-    /// it and ids are not predictable — an overflow chain written for the next
-    /// record draws from the same allocator. Two leaves' worth of state is the
-    /// most this ever holds.
-    async fn close_leaf(&mut self, more_records: bool) -> Result<()> {
-        let page_id = match self.leaf_page_id.take() {
-            Some(reserved) => reserved,
-            None => self.tree.allocate_page(),
-        };
-        let right_sibling = if more_records {
-            let next = self.tree.allocate_page();
-            self.leaf_page_id = Some(next);
-            next
-        } else {
-            0
-        };
+    /// The leaf carries zero sibling links, as every leaf the write path
+    /// produces does. A later commit relocates a leaf by copy-on-write and
+    /// rewrites only its parent spine, so a nonzero link goes stale with the
+    /// first such commit. Every scan finds the next leaf through the parents.
+    async fn close_leaf(&mut self) -> Result<()> {
+        let page_id = self.tree.allocate_page();
         let records = std::mem::take(&mut self.leaf_records);
         let first_key = records
             .first()
             .map(|(key, _)| key.clone())
             .unwrap_or_default();
         let leaf = Leaf {
-            left_sibling: self.left_sibling,
-            right_sibling,
+            left_sibling: 0,
+            right_sibling: 0,
             records,
         };
         self.tree.write_leaf(page_id, &leaf).await?;
         self.flush_if_dirty_budget().await?;
-        self.left_sibling = page_id;
         self.leaf_used = node::HEADER_LEN;
         if self.leaf_count == 0 {
             self.first_leaf_page_id = page_id;

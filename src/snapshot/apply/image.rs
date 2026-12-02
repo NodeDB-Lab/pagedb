@@ -19,7 +19,7 @@
 use crate::Result;
 use crate::errors::PagedbError;
 use crate::vfs::types::OpenMode;
-use crate::vfs::{Vfs, VfsFile, read_exact_at, write_all_at};
+use crate::vfs::{FileRemoval, Vfs, VfsFile, read_exact_at, remove_file, write_all_at};
 
 /// Bytes copied per read/write round trip while cloning the base image. A fixed
 /// window keeps the copy's residency independent of how large `main.db` is.
@@ -42,8 +42,9 @@ pub(crate) async fn clone_base_image<V: Vfs>(
     vfs: &V,
     base_path: &str,
     staged_path: &str,
+    removal: FileRemoval,
 ) -> Result<()> {
-    discard_staged_image(vfs, staged_path).await;
+    discard_staged_image(vfs, staged_path, removal).await;
 
     let mut base = vfs.open(base_path, OpenMode::Read).await?;
     let total = base.len().await?;
@@ -67,11 +68,11 @@ pub(crate) async fn clone_base_image<V: Vfs>(
     staged.sync().await
 }
 
-/// Remove an abandoned staged image.
+/// Remove an abandoned staged image as `removal` selects.
 ///
 /// Errors are dropped deliberately: the scratch is unreferenced by any durable
 /// header, so its absence is the only state that matters and a removal failure
 /// must not replace the error the caller is already returning.
-pub(crate) async fn discard_staged_image<V: Vfs>(vfs: &V, staged_path: &str) {
-    let _ = vfs.remove(staged_path).await;
+pub(crate) async fn discard_staged_image<V: Vfs>(vfs: &V, staged_path: &str, removal: FileRemoval) {
+    let _ = remove_file(vfs, staged_path, removal).await;
 }

@@ -7,7 +7,6 @@ use crate::btree::BTree;
 use crate::catalog::codec::{Catalog, RealmQuotas};
 use crate::errors::PagedbError;
 use crate::pager::anchor::HeaderCursor;
-use crate::pager::header::commit_header;
 use crate::vfs::Vfs;
 use crate::{RealmId, Result};
 
@@ -35,7 +34,7 @@ impl<V: Vfs + Clone> Db<V> {
         // A drop or error before the header write leaves nothing staged in the
         // cache. A drop or error from the header write on poisons the handle.
         let unpublished = self.discard_unpublished_pages_on_drop();
-        let mut cat_tree = BTree::open(
+        let mut cat_tree = BTree::open_rewrite(
             self.pager.clone(),
             self.realm_id,
             state.catalog_root_page_id,
@@ -86,15 +85,10 @@ impl<V: Vfs + Clone> Db<V> {
         )?;
         let hk_clone = { self.hk.read().clone() };
         let publish = self.arm_durable_publish(crate::CommitId(state.latest_commit_id));
-        let new_slot = match commit_header(
-            &*self.vfs,
-            &self.main_db_path,
-            &hk_clone,
-            &fields,
-            header_cursor.slot,
-            self.page_size,
-        )
-        .await
+        let new_slot = match self
+            .pager
+            .commit_main_header(&hk_clone, &fields, header_cursor.slot)
+            .await
         {
             Ok(slot) => slot,
             Err(error) => return Err(publish.header_write_failed(error)),
@@ -116,6 +110,7 @@ impl<V: Vfs + Clone> Db<V> {
                 crate::CommitId(state.latest_commit_id),
                 counter_anchor,
                 &[],
+                None,
             )
             .await?;
         publish.disarm();
@@ -132,12 +127,13 @@ impl<V: Vfs + Clone> Db<V> {
         self.ensure_usable()?;
         let (_hold, snapshot) = self.hold_published_snapshot().await?;
         let key = Catalog::quota_key(realm);
-        let cat_tree = BTree::open(
+        let cat_tree = BTree::open_snapshot(
             self.pager.clone(),
             self.realm_id,
             snapshot.catalog_root_page_id,
             snapshot.next_page_id,
             self.page_size,
+            crate::CommitId(snapshot.commit_id),
         );
         match cat_tree.get(&key).await? {
             Some(bytes) => Catalog::decode_realm_quotas(&bytes),

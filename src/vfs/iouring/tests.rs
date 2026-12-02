@@ -165,6 +165,38 @@ async fn a_sync_waits_for_a_dropped_write() {
     assert_eq!(fixture.contents(), DROPPED);
 }
 
+/// `sync_data` must also observe the file's write-order gate.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sync_data_waits_for_a_dropped_write() {
+    let Some(mut fixture) = fixture().await else {
+        return;
+    };
+    let stall = drop_a_write_in_flight(&mut fixture.file, &fixture.free_ring).await;
+
+    let mut sync_data = Box::pin(fixture.file.sync_data());
+    assert!(
+        timeout(PATIENCE, &mut sync_data).await.is_err(),
+        "the sync_data finished while the dropped write was in flight"
+    );
+    drop(stall);
+    bounded(sync_data).await.unwrap();
+
+    assert_eq!(fixture.contents(), DROPPED);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sync_data_round_trip() {
+    let Some(mut fixture) = fixture().await else {
+        return;
+    };
+    fixture.file.write_at(0, DROPPED).await.unwrap();
+    fixture.file.sync().await.unwrap();
+    fixture.file.write_at(0, NEXT).await.unwrap();
+    fixture.file.sync_data().await.unwrap();
+
+    assert_eq!(fixture.contents(), NEXT);
+}
+
 /// A reopen after a poisoned handle reads the header slots. They must not change
 /// under it, and the same goes for a handle closed with its write in flight.
 #[tokio::test(flavor = "current_thread")]

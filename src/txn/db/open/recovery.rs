@@ -4,7 +4,7 @@ use crate::Result;
 use crate::crypto::SecretKey;
 use crate::pager::freelist;
 use crate::pager::structural_header::MainDbHeaderFields;
-use crate::vfs::{Vfs, remove_if_present};
+use crate::vfs::{Vfs, remove_file_if_present};
 
 use super::super::catalog::history_policy::proves_unreadable_pages;
 use super::super::core::Db;
@@ -28,13 +28,22 @@ pub(super) async fn recover_open_state<V: Vfs + Clone>(
         db.retry_pending_apply_journal().await?;
     }
 
+    let removal = db.pager.file_removal();
+    if capabilities.collects_garbage() {
+        // A swap that secure delete covered can leave a second name of the
+        // replaced `main.db`. Resolving it wipes a replaced image and keeps the
+        // live file.
+        db.resolve_pending_image_wipes().await?;
+    }
+
     if capabilities.runs_standalone_recovery() {
         // Compaction, `rekey_db`, and `rekey_into_writer` each build a replacement
         // `main.db` beside the live one and publish it by rename. A scratch
         // still present at open is one whose rename never happened. A rekey's
         // durable intent starts its rebuild over below.
         for suffix in [".compact", ".fork", ".rekey"] {
-            remove_if_present(&*db.vfs, &format!("{}{suffix}", db.main_db_path)).await?;
+            remove_file_if_present(&*db.vfs, &format!("{}{suffix}", db.main_db_path), removal)
+                .await?;
         }
 
         // A fork's segments wait outside the orphan scan until its `main.db`
@@ -48,7 +57,7 @@ pub(super) async fn recover_open_state<V: Vfs + Clone>(
         // that died with its process would accumulate for the life of the
         // store. Gated with the removals above because it needs write
         // authority.
-        crate::recovery::scratch::delete_orphaned_scratch(&*db.vfs).await?;
+        crate::recovery::scratch::delete_orphaned_scratch(&*db.vfs, removal).await?;
 
         // Same reasoning for retired segments. A tombstone is only reachable by
         // a reader that pinned it before the retirement, and no such reader can
@@ -56,7 +65,7 @@ pub(super) async fn recover_open_state<V: Vfs + Clone>(
         // open belongs to a handle that is gone. Without this, a crash between
         // retiring a segment and reclaiming it leaked that file permanently, and
         // stores carried the residue of every crash they had ever had.
-        match crate::recovery::gc::delete_tombstone_files(&*db.vfs).await {
+        match crate::recovery::gc::delete_tombstone_files(&*db.vfs, db.pager.file_removal()).await {
             Ok((0, _)) => {}
             Ok((count, bytes)) => tracing::info!(
                 reclaimed_segments = count,
@@ -81,7 +90,7 @@ pub(super) async fn recover_open_state<V: Vfs + Clone>(
     {
         if capabilities.applies_interrupted_apply() {
             let staged = crate::snapshot::apply::staged_image_path(&db.main_db_path);
-            remove_if_present(&*db.vfs, &staged).await?;
+            remove_file_if_present(&*db.vfs, &staged, removal).await?;
         }
     }
 
@@ -114,30 +123,19 @@ pub(super) async fn recover_open_state<V: Vfs + Clone>(
         (state.catalog_root_page_id, state.next_page_id)
     };
     let recovery_commit = db.latest_commit().0;
+    let scan = crate::recovery::CatalogScan {
+        vfs: &*db.vfs,
+        pager: db.pager.clone(),
+        db_realm_id: db.realm_id,
+        catalog_root_page_id,
+        next_page_id,
+        page_size: db.page_size,
+        parent_file_id: db.file_id,
+    };
     if capabilities.runs_standalone_recovery() {
-        crate::recovery::repair_catalog(
-            &*db.vfs,
-            db.pager.clone(),
-            db.realm_id,
-            catalog_root_page_id,
-            next_page_id,
-            db.page_size,
-            db.file_id,
-            recovery_commit,
-        )
-        .await?;
+        crate::recovery::repair_catalog(scan, recovery_commit).await?;
     } else {
-        crate::recovery::verify_catalog(
-            &*db.vfs,
-            db.pager.clone(),
-            db.realm_id,
-            catalog_root_page_id,
-            next_page_id,
-            db.page_size,
-            db.file_id,
-            recovery_commit,
-        )
-        .await?;
+        crate::recovery::verify_catalog(scan).await?;
     }
 
     db.validate_counter_rows(catalog_root_page_id, next_page_id)

@@ -3,13 +3,16 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering as AtomOrd;
 
+use super::birth::check_birth;
 use super::guard::PageGuard;
 use super::pager::Pager;
 use crate::crypto::Aad;
 use crate::crypto::aad::{AadFields, MAIN_DB_SEGMENT_ID};
 use crate::errors::{CorruptionDetail, PagedbError};
 use crate::pager::cache::{FileKey, Page};
-use crate::pager::format::data_page::{extract_page_header_ids, extract_page_kind, open_data_page};
+use crate::pager::format::data_page::{
+    extract_page_birth, extract_page_header_ids, extract_page_kind, open_data_page,
+};
 use crate::pager::format::page_kind::PageKind;
 use crate::vfs::{Vfs, read_exact_at};
 use crate::{RealmId, Result};
@@ -57,6 +60,45 @@ impl KindBinding {
 }
 
 impl<V: Vfs> Pager<V> {
+    /// Whether `page` authenticates under the kind, epoch, cipher, and birth its
+    /// own envelope names. Reached only on the error path of a snapshot read.
+    fn opens_as_written(
+        &self,
+        file: FileKey,
+        page: &[u8],
+        page_id: u64,
+        realm_id: RealmId,
+        segment_id: [u8; 16],
+    ) -> bool {
+        let (Ok((cipher_id, mk_epoch)), Ok(kind), Ok(birth)) = (
+            extract_page_header_ids(page),
+            extract_page_kind(page),
+            extract_page_birth(page),
+        ) else {
+            return false;
+        };
+        let aad = Aad::from_fields(AadFields {
+            cipher_id: cipher_id.as_byte(),
+            page_kind: kind.as_byte(),
+            mk_epoch,
+            page_id,
+            realm_id,
+            segment_id,
+            birth,
+        });
+        let Ok(mk) = self.mk_for(mk_epoch, cipher_id) else {
+            return false;
+        };
+        let mut lru = self.dek_lru.lock();
+        let Ok(cipher) =
+            lru.get_or_derive(realm_id, self.file_identity(file), mk_epoch, cipher_id, &mk)
+        else {
+            return false;
+        };
+        let mut copy = page.to_vec();
+        open_data_page(&mut copy, &aad, cipher).is_ok()
+    }
+
     /// Read a main.db page. Decrypts on cache miss using the epoch and cipher
     /// recorded in the on-disk page header, not from the pager's `active_epoch` or
     /// configured cipher. This makes mixed-epoch and mixed-cipher page coexistence
@@ -66,6 +108,21 @@ impl<V: Vfs> Pager<V> {
         page_id: u64,
         realm_id: RealmId,
         expected_kind: PageKind,
+    ) -> Result<PageGuard> {
+        self.read_main_page_at(page_id, realm_id, expected_kind, None)
+            .await
+    }
+
+    /// Like [`Self::read_main_page`], for a reader pinned at commit `bound`.
+    ///
+    /// A page whose birth is above `bound` returns
+    /// [`PagedbError::PageNewerThanSnapshot`]. `None` accepts every birth.
+    pub async fn read_main_page_at(
+        &self,
+        page_id: u64,
+        realm_id: RealmId,
+        expected_kind: PageKind,
+        bound: Option<u64>,
     ) -> Result<PageGuard> {
         if !expected_kind.is_main_db() {
             return Err(PagedbError::IllegalPageKind);
@@ -78,6 +135,7 @@ impl<V: Vfs> Pager<V> {
                 realm_id,
                 KindBinding::Fixed(expected_kind),
                 MAIN_DB_SEGMENT_ID,
+                bound,
             )
             .await?;
         Ok(guard)
@@ -97,12 +155,24 @@ impl<V: Vfs> Pager<V> {
         page_id: u64,
         realm_id: RealmId,
     ) -> Result<(PageGuard, PageKind)> {
+        self.read_main_node_at(page_id, realm_id, None).await
+    }
+
+    /// Like [`Self::read_main_node`], for a reader pinned at commit `bound`.
+    /// The birth check matches [`Self::read_main_page_at`].
+    pub async fn read_main_node_at(
+        &self,
+        page_id: u64,
+        realm_id: RealmId,
+        bound: Option<u64>,
+    ) -> Result<(PageGuard, PageKind)> {
         self.read_page(
             FileKey::Main,
             page_id,
             realm_id,
             KindBinding::Node,
             MAIN_DB_SEGMENT_ID,
+            bound,
         )
         .await
     }
@@ -116,6 +186,9 @@ impl<V: Vfs> Pager<V> {
     /// AAD is constructed from on-disk header bytes, not from `Pager.active_epoch`
     /// or the configured cipher. This makes mixed-epoch and mixed-cipher coexistence
     /// work correctly without global invariants.
+    ///
+    /// A page whose birth is above `bound` returns `PageNewerThanSnapshot`,
+    /// whether it came from the cache or from disk.
     #[allow(clippy::too_many_lines)]
     pub(super) async fn read_page(
         &self,
@@ -124,12 +197,13 @@ impl<V: Vfs> Pager<V> {
         realm_id: RealmId,
         binding: KindBinding,
         segment_id: [u8; 16],
+        bound: Option<u64>,
     ) -> Result<(PageGuard, PageKind)> {
         // Cache fast-path: verify realm matches to prevent cross-realm hits.
         {
             let mut cache = self.inner.cache_for_key(file).lock();
             if let Some((page, slot)) = cache.get_and_pin((file, page_id))? {
-                let kind = match check_resident_page(&page, realm_id, binding) {
+                let kind = match check_resident_page(&page, page_id, realm_id, binding, bound) {
                     Ok(kind) => kind,
                     Err(error) => {
                         cache.unpin_at(slot, (file, page_id));
@@ -198,7 +272,7 @@ impl<V: Vfs> Pager<V> {
                 // is not that condition, and retrying it would only mask a
                 // one-shot backend fault.
                 let mut f = file_handle.lock().await;
-                read_exact_at(&mut *f, page_offset, &mut buf).await?;
+                read_exact_at(&mut f.file, page_offset, &mut buf).await?;
             }
 
             // Extract the cipher_id and mk_epoch recorded in this specific page's
@@ -213,6 +287,16 @@ impl<V: Vfs> Pager<V> {
                     continue;
                 }
             };
+            // The birth feeds the AAD, so it counts once the page opens.
+            let on_disk_birth = extract_page_birth(&buf)?;
+            // A page a later commit wrote can hold another kind than the one the
+            // pointer expects. When it opens under the kind its own envelope
+            // names, the read reports the reuse instead of a tag failure.
+            if bound.is_some_and(|pinned| on_disk_birth > pinned)
+                && self.opens_as_written(file, &buf, page_id, realm_id, segment_id)
+            {
+                check_birth(page_id, on_disk_birth, bound)?;
+            }
 
             // Resolve the kind to authenticate under. `Fixed` uses the caller's
             // kind (a mismatch with the on-disk byte is a misroute detected by
@@ -238,6 +322,7 @@ impl<V: Vfs> Pager<V> {
                 page_id,
                 realm_id,
                 segment_id,
+                birth: on_disk_birth,
             });
             let decrypt_result = {
                 let mk_snapshot = self.mk_for(on_disk_epoch, on_disk_cipher_id);
@@ -258,7 +343,12 @@ impl<V: Vfs> Pager<V> {
             };
             match decrypt_result {
                 Ok(_page_kind) => {
-                    let page = Arc::new(Page::new_with_meta(buf, auth_kind.as_byte(), realm_id.0));
+                    let page = Arc::new(Page::new_with_meta(
+                        buf,
+                        auth_kind.as_byte(),
+                        realm_id.0,
+                        on_disk_birth,
+                    ));
                     let key = (file, page_id);
                     let mut cache = self.inner.cache_for_key(file).lock();
                     // A main handle closed since this read began. The bytes can
@@ -267,6 +357,7 @@ impl<V: Vfs> Pager<V> {
                     if matches!(file, FileKey::Main)
                         && self.handle_generation.load(AtomOrd::SeqCst) != handle_generation
                     {
+                        check_birth(page_id, on_disk_birth, bound)?;
                         return Ok((
                             PageGuard {
                                 page,
@@ -281,7 +372,7 @@ impl<V: Vfs> Pager<V> {
                     // page can be resident by now. That page wins, and it gets
                     // the same checks as a cache hit.
                     let (page, slot) = cache.insert_and_pin(key, page)?;
-                    let kind = match check_resident_page(&page, realm_id, binding) {
+                    let kind = match check_resident_page(&page, page_id, realm_id, binding, bound) {
                         Ok(kind) => kind,
                         Err(error) => {
                             cache.unpin_at(slot, key);
@@ -372,16 +463,26 @@ impl<V: Vfs> Pager<V> {
     }
 }
 
-/// Check a resident page against the caller's realm and kind binding.
+/// Check a resident page against the caller's realm, birth bound, and kind
+/// binding.
 ///
 /// A `Fixed` binding enforces the same kind check a cold read's AAD does. Without
 /// it, a stale pointer reading a recycled page under the wrong kind succeeds while
 /// the page is warm. The damage then stays hidden until the page is evicted. A
 /// `Node` binding trusts the page's own authenticated kind byte, restricted to
 /// the two B+ tree node kinds.
-fn check_resident_page(page: &Page, realm_id: RealmId, binding: KindBinding) -> Result<PageKind> {
+fn check_resident_page(
+    page: &Page,
+    page_id: u64,
+    realm_id: RealmId,
+    binding: KindBinding,
+    bound: Option<u64>,
+) -> Result<PageKind> {
     if page.realm_id_bytes != Some(realm_id.0) {
         return Err(PagedbError::ChecksumFailure);
     }
+    // A resident page is authenticated or this handle wrote it, so its birth
+    // decides before its kind does.
+    check_birth(page_id, page.birth, bound)?;
     binding.resolve_cached(page.kind_byte)
 }

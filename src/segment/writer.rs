@@ -11,15 +11,15 @@ use crate::crypto::nonce::SegmentNonceGen;
 use crate::errors::{Evictable, PagedbError};
 use crate::pager::Pager;
 use crate::pager::format::data_page::{ENVELOPE_OVERHEAD, body_mut, seal_data_page};
-use crate::pager::format::segment_footer::{
-    FORMAT_VERSION, SegmentFooterFields, encode_segment_footer, max_manifest_len,
-};
+use crate::pager::format::segment_footer::{FORMAT_VERSION, max_manifest_len};
 use crate::pager::format::structural_header::{SegmentHeaderFields, encode_segment_header};
 use crate::vfs::types::OpenMode;
-use crate::vfs::{Vfs, VfsFile, write_all_at};
+use crate::vfs::{Vfs, write_all_at};
 use crate::{RealmId, Result};
 
-use super::types::{EXTENT_INDEX_ENTRY_LEN, ExtentIndexEntry, ExtentRef, PageId, SegmentPageKind};
+use super::types::{ExtentIndexEntry, ExtentRef, PageId, SegmentPageKind};
+
+mod seal;
 
 pub struct SegmentWriter<V: Vfs + Clone> {
     pager: Arc<Pager<V>>,
@@ -215,8 +215,20 @@ impl<V: Vfs + Clone> SegmentWriter<V> {
         self.append_page(kind, payload).await
     }
 
+    /// The most payload bytes one segment page holds at this store's page size.
+    pub fn page_payload_capacity(&self) -> usize {
+        self.page_size - ENVELOPE_OVERHEAD
+    }
+
+    /// Append `bytes` as one extent of pages of [`Self::page_payload_capacity`]
+    /// bytes. Empty `bytes` fails with `EmptyExtent`.
+    pub async fn append_bytes(&mut self, bytes: &[u8]) -> Result<ExtentRef> {
+        let pages: Vec<&[u8]> = bytes.chunks(self.page_payload_capacity()).collect();
+        self.append_extent(&pages).await
+    }
+
     pub async fn append_page(&mut self, kind: SegmentPageKind, payload: &[u8]) -> Result<PageId> {
-        let cap = self.page_size - ENVELOPE_OVERHEAD;
+        let cap = self.page_payload_capacity();
         if payload.len() > cap {
             return Err(PagedbError::PayloadTooLarge);
         }
@@ -230,6 +242,7 @@ impl<V: Vfs + Clone> SegmentWriter<V> {
             page_id,
             realm_id: self.realm_id,
             segment_id: self.segment_id,
+            birth: crate::crypto::aad::NO_BIRTH,
         });
 
         let mut buf = vec![0u8; self.page_size];
@@ -295,134 +308,15 @@ impl<V: Vfs + Clone> SegmentWriter<V> {
     /// `index_page_count` so that `SegmentReader` can locate the index without
     /// scanning the whole file. Segments with no extents (only `append_page`
     /// calls) record `index_page_count = 0`.
-    #[allow(clippy::too_many_lines)]
     pub async fn seal(mut self) -> Result<SegmentMeta> {
         tracing::debug!(name = "segment.seal", "sealing segment file");
         let pager_mk_seal = self.pinned_master_key()?;
         let hk = derive_hk(&pager_mk_seal)?;
 
-        // ── Write extent index block ──────────────────────────────────────────
-        let entries_per_page = (self.page_size
-            - crate::pager::format::data_page::ENVELOPE_OVERHEAD)
-            / EXTENT_INDEX_ENTRY_LEN;
-        let index_start_page: u64;
-        let index_page_count: u32;
-
-        if let Some((source_index_start, source_index_count)) = self.rekey_footer_layout {
-            let footer_page_id = self.next_page_id;
-            let invalid_layout = if source_index_count == 0 {
-                source_index_start != 0
-            } else {
-                source_index_start == 0
-                    || source_index_start.checked_add(u64::from(source_index_count))
-                        != Some(footer_page_id)
-            };
-            if invalid_layout {
-                return Err(PagedbError::segment_geometry_invalid("rekey.index_layout"));
-            }
-            index_start_page = source_index_start;
-            index_page_count = source_index_count;
-        } else if self.extents.is_empty() {
-            index_start_page = 0;
-            index_page_count = 0;
-        } else {
-            // Entries sorted by start_page_id (they are already in insertion
-            // order, which equals ascending start_page_id because append_extent
-            // assigns monotonically increasing page ids).
-            index_start_page = self.next_page_id;
-            let total_entries = self.extents.len();
-            let pages_needed = total_entries.div_ceil(entries_per_page);
-            index_page_count =
-                u32::try_from(pages_needed).map_err(|_| PagedbError::PayloadTooLarge)?;
-
-            for page_idx in 0..pages_needed {
-                let page_id = self.next_page_id;
-                let nonce = self.nonce_gen.next_nonce()?;
-                let aad = crate::crypto::aad::Aad::from_fields(crate::crypto::aad::AadFields {
-                    cipher_id: self.cipher_id,
-                    page_kind: crate::pager::format::page_kind::PageKind::SegmentIndex.as_byte(),
-                    mk_epoch: self.mk_epoch,
-                    page_id,
-                    realm_id: self.realm_id,
-                    segment_id: self.segment_id,
-                });
-
-                let body_cap = self.page_size - crate::pager::format::data_page::ENVELOPE_OVERHEAD;
-                let mut body = vec![0u8; body_cap];
-
-                let start_entry = page_idx * entries_per_page;
-                let end_entry = (start_entry + entries_per_page).min(total_entries);
-                for (i, entry) in self.extents[start_entry..end_entry].iter().enumerate() {
-                    let off = i * EXTENT_INDEX_ENTRY_LEN;
-                    body[off..off + EXTENT_INDEX_ENTRY_LEN].copy_from_slice(&entry.encode());
-                }
-
-                let mut buf = vec![0u8; self.page_size];
-                crate::pager::format::data_page::body_mut(&mut buf)[..body_cap]
-                    .copy_from_slice(&body);
-                {
-                    let pager_mk_idx = self.pinned_master_key()?;
-                    let mut lru = self.pager.dek_lru().lock();
-                    let cipher = lru.get_or_derive(
-                        self.realm_id,
-                        self.segment_id,
-                        self.mk_epoch,
-                        crate::crypto::CipherId::from_byte(self.cipher_id)?,
-                        &pager_mk_idx,
-                    )?;
-                    crate::pager::format::data_page::seal_data_page(
-                        &mut buf,
-                        crate::pager::format::page_kind::PageKind::SegmentIndex,
-                        0,
-                        self.mk_epoch,
-                        &nonce,
-                        &aad,
-                        cipher,
-                    )?;
-                }
-
-                let offset = page_id
-                    .checked_mul(self.page_size as u64)
-                    .ok_or_else(|| PagedbError::Io(std::io::Error::other("offset overflow")))?;
-                write_all_at(&mut self.file, offset, &buf).await?;
-                self.next_page_id += 1;
-                self.total_bytes = self.total_bytes.saturating_add(self.page_size as u64);
-            }
-        }
-
-        // ── Write footer ──────────────────────────────────────────────────────
-        let footer_page_id = self.next_page_id;
-        let footer_fields = SegmentFooterFields {
-            format_version: FORMAT_VERSION,
-            cipher_id: self.cipher_id,
-            segment_id: self.segment_id,
-            parent_file_id: self.parent_file_id,
-            realm_id: self.realm_id,
-            mk_epoch: self.mk_epoch,
-            page_count: footer_page_id + 1,
-            total_bytes: self.total_bytes + self.page_size as u64,
-            final_counter: self.nonce_gen.final_counter(),
-            index_start_page,
-            index_page_count,
-        };
-        let footer_bytes = {
-            let pager_mk_footer = self.pinned_master_key()?;
-            let mut lru = self.pager.dek_lru().lock();
-            let cipher = lru.get_or_derive(
-                self.realm_id,
-                self.segment_id,
-                self.mk_epoch,
-                crate::crypto::CipherId::from_byte(self.cipher_id)?,
-                &pager_mk_footer,
-            )?;
-            encode_segment_footer(&footer_fields, &self.manifest, &hk, cipher, self.page_size)?
-        };
-        let offset = footer_page_id
-            .checked_mul(self.page_size as u64)
-            .ok_or_else(|| PagedbError::Io(std::io::Error::other("offset overflow")))?;
-        write_all_at(&mut self.file, offset, &footer_bytes).await?;
-        self.file.sync().await?;
-        self.pager.vfs().sync_dir(self.dir).await?;
+        let (index_start_page, index_page_count) = self.write_extent_index().await?;
+        let footer_fields = self
+            .write_footer(&hk, index_start_page, index_page_count)
+            .await?;
 
         Ok(SegmentMeta {
             segment_id: self.segment_id,
@@ -430,7 +324,7 @@ impl<V: Vfs + Clone> SegmentWriter<V> {
             realm_id: self.realm_id,
             parent_file_id: self.parent_file_id,
             linked_commit: None,
-            page_count: footer_page_id + 1,
+            page_count: footer_fields.page_count,
             total_bytes: footer_fields.total_bytes,
             final_counter: footer_fields.final_counter,
             mk_epoch: self.mk_epoch,

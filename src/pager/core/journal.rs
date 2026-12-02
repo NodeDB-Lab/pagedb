@@ -84,6 +84,7 @@ impl<V: Vfs> Pager<V> {
                 realm_id,
                 KindBinding::Fixed(PageKind::ApplyJournal),
                 journal_id,
+                None,
             )
             .await?;
         Ok(guard)

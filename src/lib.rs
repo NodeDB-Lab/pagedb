@@ -54,8 +54,8 @@ pub use segment::{
 };
 pub use snapshot::{ApplyStats, SnapshotStats};
 pub use txn::{
-    CounterRef, Db, DbMode, ReadTxn, ReaderStallPolicy, ScanBatch, ScanLimit, ScratchOffset,
-    SpillScope, WriteTxn,
+    CommitPublication, CounterRef, Db, DbMode, OwnedReadTxn, ReadTxn, ReaderStallPolicy, ScanBatch,
+    ScanLimit, ScratchOffset, SpillScope, WriteTxn,
 };
 
 /// Opaque cryptographic isolation scope identifier.

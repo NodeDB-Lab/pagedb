@@ -1,9 +1,13 @@
 //! AAD (Associated Authenticated Data) builders for the page envelope.
 //!
 //! Layout for Format A data pages and Format C segment footers:
-//!   `cipher_id` ‖ `page_kind` ‖ `mk_epoch` ‖ `page_id` ‖ `realm_id` ‖ `segment_id`
+//!   `cipher_id` ‖ `page_kind` ‖ `mk_epoch` ‖ `page_id` ‖ `realm_id` ‖ `segment_id` ‖ `birth`
 //!
-//! Widths: 1 + 1 + 8 + 8 + 16 + 16 = 50 bytes.
+//! Widths: 1 + 1 + 8 + 8 + 16 + 16 + 8 = 58 bytes.
+//!
+//! `birth` is the commit that wrote a `main.db` page. Binding it here stops a
+//! recycled page from passing as a page of an older snapshot. Pages outside
+//! `main.db` carry [`NO_BIRTH`].
 
 use crate::RealmId;
 
@@ -15,6 +19,10 @@ pub const PAGE_KIND_SEGMENT_FOOTER: u8 = 0x20;
 /// Sentinel `segment_id` for main.db pages (B+ tree, catalog, counter).
 pub const MAIN_DB_SEGMENT_ID: [u8; 16] = [0u8; 16];
 
+/// Birth of a page that no snapshot reads by commit: segment pages, segment
+/// footers, and spill pages.
+pub const NO_BIRTH: u64 = 0;
+
 /// Fields that constitute one AAD value. Pass-by-value; cheap.
 #[derive(Debug, Clone, Copy)]
 pub struct AadFields {
@@ -24,6 +32,8 @@ pub struct AadFields {
     pub page_id: u64,
     pub realm_id: RealmId,
     pub segment_id: [u8; 16],
+    /// Commit that wrote the page. See the module docs.
+    pub birth: u64,
 }
 
 /// Materialised AAD bytes ready to hand to an AEAD primitive.
@@ -31,7 +41,7 @@ pub struct AadFields {
 pub struct Aad(pub [u8; Aad::LEN]);
 
 impl Aad {
-    pub const LEN: usize = 1 + 1 + 8 + 8 + 16 + 16;
+    pub const LEN: usize = 1 + 1 + 8 + 8 + 16 + 16 + 8;
 
     #[must_use]
     pub fn from_fields(f: AadFields) -> Self {
@@ -48,12 +58,22 @@ impl Aad {
         out[o..o + 16].copy_from_slice(&f.realm_id.0);
         o += 16;
         out[o..o + 16].copy_from_slice(&f.segment_id);
+        o += 16;
+        out[o..o + 8].copy_from_slice(&f.birth.to_le_bytes());
         Self(out)
     }
 
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// The `birth` field, as little-endian bytes in the layout above.
+    #[must_use]
+    pub fn birth_bytes(&self) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&self.0[Self::LEN - 8..]);
+        out
     }
 }
 
@@ -70,6 +90,7 @@ mod tests {
             page_id: 0xAABB_CCDD_EEFF_0011,
             realm_id: RealmId([0x33; 16]),
             segment_id: [0x44; 16],
+            birth: 0x0909_0808_0707_0606,
         };
         let aad = Aad::from_fields(f);
         assert_eq!(aad.0[0], 1);
@@ -80,7 +101,8 @@ mod tests {
         assert_eq!(&aad.0[10..18], &0xAABB_CCDD_EEFF_0011u64.to_le_bytes());
         assert_eq!(&aad.0[18..34], &[0x33; 16]);
         assert_eq!(&aad.0[34..50], &[0x44; 16]);
-        assert_eq!(aad.0.len(), 50);
+        assert_eq!(&aad.0[50..58], &0x0909_0808_0707_0606u64.to_le_bytes());
+        assert_eq!(aad.0.len(), 58);
     }
 
     #[test]
@@ -92,9 +114,10 @@ mod tests {
             page_id: 99,
             realm_id: RealmId([0; 16]),
             segment_id: [0; 16],
+            birth: 7,
         };
         let a = Aad::from_fields(base).0;
-        let mut variants: Vec<[u8; 50]> = Vec::new();
+        let mut variants: Vec<[u8; Aad::LEN]> = Vec::new();
         for f in [
             AadFields {
                 cipher_id: 2,
@@ -120,6 +143,7 @@ mod tests {
                 segment_id: [1; 16],
                 ..base
             },
+            AadFields { birth: 8, ..base },
         ] {
             variants.push(Aad::from_fields(f).0);
         }

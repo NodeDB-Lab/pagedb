@@ -390,12 +390,6 @@ mod imp {
                 "pagedb.corruption.page_kind_aliased",
                 format!("PageKindAliased:walked_as={walked_as}:referenced_as={referenced_as}"),
             ),
-            // `CorruptionDetail` is `#[non_exhaustive]`: within this crate that
-            // only guards against missing a match arm when a variant is added,
-            // not against external construction, so a catch-all still reports
-            // *something* rather than silently dropping a future variant.
-            #[allow(unreachable_patterns)]
-            _ => ("pagedb.corruption.other", "Other".to_owned()),
         }
     }
 

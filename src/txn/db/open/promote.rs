@@ -8,7 +8,6 @@ use crate::crypto::SecretKey;
 use crate::errors::PagedbError;
 use crate::options::OpenOptions;
 use crate::pager::anchor::HeaderCursor;
-use crate::pager::header::commit_header;
 use crate::vfs::Vfs;
 use crate::{RealmId, Result};
 
@@ -17,7 +16,8 @@ use super::super::super::mode::{
 };
 use super::super::core::{Db, WriterState};
 use super::super::restore_mode;
-use super::modes::{DbModeCapabilities, map_lock_contention};
+use super::modes::DbModeCapabilities;
+use super::sentinels::map_lock_contention;
 
 impl<V: Vfs + Clone> Db<V> {
     /// Promote a frozen read-only handle to Follower mode after excluding all
@@ -142,7 +142,8 @@ impl<V: Vfs + Clone> Db<V> {
         drop(acquisition);
         crate::diag::lock_acquired(role, WRITER_LOCK_PATH);
         self.sentinel_locks.push(writer_lock);
-        Ok(())
+        // A writer reuses pages, so it scans the pins observers hold.
+        self.join_reader_table_as_writer().await
     }
 
     /// Record a restore-mode transition with a header-only commit.
@@ -156,15 +157,10 @@ impl<V: Vfs + Clone> Db<V> {
         let mut fields = self.state_header_fields(state, seq, counter_anchor)?;
         fields.restore_mode = mode;
         let hk = self.hk.read().clone();
-        let slot = commit_header(
-            &*self.vfs,
-            &self.main_db_path,
-            &hk,
-            &fields,
-            cursor.slot,
-            self.page_size,
-        )
-        .await?;
+        let slot = self
+            .pager
+            .commit_main_header(&hk, &fields, cursor.slot)
+            .await?;
         self.pager.note_header_written(HeaderCursor { slot, seq });
         self.pager.commit_anchor(counter_anchor)?;
         state.restore_mode = mode;

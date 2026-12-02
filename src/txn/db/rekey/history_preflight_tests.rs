@@ -8,7 +8,7 @@ use crate::catalog::codec::{RekeyIntent, RekeyStage};
 use crate::errors::CorruptionDetail;
 use crate::txn::db::catalog::history_policy::proves_unreadable_pages;
 use crate::txn::db::core::{RekeyTestFault, decode_commit_meta, encode_commit_meta};
-use crate::txn::db::rekey::main::RekeyCatalogCommit;
+use crate::txn::db::rekey::catalog_commit::RekeyCatalogCommit;
 use crate::vfs::gated::GatedVfs;
 use crate::vfs::memory::MemVfs;
 use crate::vfs::{OpenMode, Vfs, VfsFile};
@@ -119,10 +119,13 @@ async fn rekey_prunes_a_row_holding_a_page_sealed_after_a_later_root() {
     let (guard, kind) = db.pager.read_main_node(root, REALM).await.unwrap();
     let body = guard.body_ref().to_vec();
     drop(guard);
+    // The reseal keeps the page's birth, so only its counter is out of order.
+    let scope = db.pager.birth_scope(commits[1].0);
     db.pager
         .write_main_page(root, REALM, kind, &body)
         .await
         .unwrap();
+    drop(scope);
     db.pager.flush_main(REALM).await.unwrap();
     db.evict_main_pages().unwrap();
     assert_reads_version(&db, commits[1], 1).await;
@@ -358,10 +361,13 @@ async fn move_row_root_past_the_cursor(db: &Db<MemVfs>, commit: CommitId) -> u64
     drop(guard);
 
     let moved = state.next_page_id + PAST_CURSOR_GAP;
+    // The copy keeps the birth of the commit whose row names it.
+    let scope = db.pager.birth_scope(commit.0);
     db.pager
         .write_main_page(moved, REALM, kind, &body)
         .await
         .unwrap();
+    drop(scope);
     meta.active_root_page_id = moved;
     meta.next_page_id = moved + 1;
     history.put(&key, &encode_commit_meta(&meta)).await.unwrap();

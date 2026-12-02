@@ -76,6 +76,7 @@ fn data_page_aad(page_kind: PageKind, page_id: u64) -> Aad {
         page_id,
         realm_id: REALM,
         segment_id: MAIN_DB_SEGMENT_ID,
+        birth: 0,
     })
 }
 
@@ -217,6 +218,7 @@ proptest! {
             page_id: foreign_page_id,
             realm_id: RealmId::new(foreign_realm),
             segment_id: MAIN_DB_SEGMENT_ID,
+            birth: 0,
         });
         prop_assert!(open_data_page(&mut page, &foreign, &cipher).is_err());
     }

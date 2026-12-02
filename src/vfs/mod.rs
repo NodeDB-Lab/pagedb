@@ -9,6 +9,7 @@
 pub mod android;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod blocking;
+pub(crate) mod erase;
 #[cfg(test)]
 pub(crate) mod gated;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -20,6 +21,8 @@ pub mod iocp;
     all(target_os = "android", not(target_arch = "arm")),
 ))]
 pub mod iouring;
+#[cfg(any(test, all(target_arch = "wasm32", feature = "opfs")))]
+pub(crate) mod js_number;
 pub mod memory;
 #[cfg(any(
     target_os = "linux",
@@ -46,6 +49,7 @@ pub(crate) mod write_order;
 
 #[cfg(all(target_os = "android", target_arch = "arm"))]
 pub use android::AndroidVfs;
+pub(crate) use erase::{FileRemoval, remove_file, remove_file_if_present};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use gcd::GcdVfs;
 #[cfg(target_os = "windows")]
@@ -66,7 +70,7 @@ pub use opfs::OpfsVfs;
 pub use oslock::NativeLockHandle;
 pub use traits::{Vfs, VfsFile};
 pub(crate) use traits::{
-    checked_read_progress, read_exact_at, read_exact_at_borrowed, remove_if_present, write_all_at,
+    checked_read_progress, read_exact_at, read_exact_at_borrowed, write_all_at,
 };
 pub use types::{OpenMode, ReadReq, WriteReq};
 pub use wasi::WasiVfs;

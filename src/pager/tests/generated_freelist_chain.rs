@@ -92,6 +92,7 @@ async fn fresh_pager() -> Arc<Pager<MemVfs>> {
         dek_lru_capacity: 16,
         observer_retry_count: 0,
         metrics_enabled: false,
+        secure_delete: false,
     };
     Arc::new(Pager::open(MemVfs::new(), mk, config).await.unwrap())
 }
@@ -257,7 +258,7 @@ fn written_freelist_chains_read_back_without_loss() {
 
             let outcome = block_on(async {
                 let pager = fresh_pager().await;
-                let (head, _next) = rewrite_chain(
+                let rewritten = rewrite_chain(
                     &pager,
                     REALM,
                     PAGE,
@@ -267,7 +268,7 @@ fn written_freelist_chains_read_back_without_loss() {
                     ChainTail::EMPTY,
                 )
                 .await?;
-                read_chain(&pager, REALM, head).await
+                read_chain(&pager, REALM, rewritten.head).await
             });
             let (read_entries, chain_pages) =
                 outcome.map_err(|error| TestCaseError::fail(format!("{error:?}")))?;
