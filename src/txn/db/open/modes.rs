@@ -413,6 +413,24 @@ mod tests {
     const KEK: [u8; 32] = [0x51; 32];
     const REALM: RealmId = RealmId::new([0x51; 16]);
 
+    /// Every path under `root`, sorted, without reading file bytes (safe on
+    /// Windows while a writer or observer holds mandatory byte-range locks).
+    fn file_paths(root: &Path) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path.clone());
+                }
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        paths
+    }
+
     /// Every file under `root`, keyed by its path, with its bytes.
     fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut files = BTreeMap::new();
@@ -550,7 +568,7 @@ mod tests {
         let mut write = writer.begin_write().await.unwrap();
         write.put(b"key", b"value").await.unwrap();
         write.commit().await.unwrap();
-        let files = snapshot(dir.path()).into_keys().collect::<Vec<_>>();
+        let files = file_paths(dir.path());
 
         let observer = Db::open_observer(
             open_default(dir.path()).unwrap(),
@@ -567,7 +585,7 @@ mod tests {
             Some(b"value".as_slice())
         );
         drop(read);
-        assert_eq!(snapshot(dir.path()).into_keys().collect::<Vec<_>>(), files);
+        assert_eq!(file_paths(dir.path()), files);
 
         let mut write = writer.begin_write().await.unwrap();
         write.put(b"later", b"commit").await.unwrap();
