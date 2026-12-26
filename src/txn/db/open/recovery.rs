@@ -17,9 +17,19 @@ pub(super) async fn recover_open_state<V: Vfs + Clone>(
     fields: &MainDbHeaderFields,
 ) -> Result<()> {
     let capabilities = db.mode.open_capabilities();
-    let admission = db
-        .admit_rekey_recovery(primary_kek, counterpart_kek)
-        .await?;
+    let admission = match db.admit_rekey_recovery(primary_kek, counterpart_kek).await {
+        Ok(admission) => admission,
+        Err(error) => {
+            return Err(classify_legacy_format_error(
+                db,
+                primary_kek,
+                counterpart_kek,
+                fields,
+                error,
+            )
+            .await);
+        }
+    };
 
     if fields.apply_journal_root_page_id != 0 || fields.apply_journal_root_version != 0 {
         if !capabilities.applies_interrupted_apply() {
@@ -132,10 +142,15 @@ pub(super) async fn recover_open_state<V: Vfs + Clone>(
         page_size: db.page_size,
         parent_file_id: db.file_id,
     };
-    if capabilities.runs_standalone_recovery() {
-        crate::recovery::repair_catalog(scan, recovery_commit).await?;
+    let catalog_result = if capabilities.runs_standalone_recovery() {
+        crate::recovery::repair_catalog(scan, recovery_commit).await
     } else {
-        crate::recovery::verify_catalog(scan).await?;
+        crate::recovery::verify_catalog(scan).await
+    };
+    if let Err(error) = catalog_result {
+        return Err(
+            classify_legacy_format_error(db, primary_kek, counterpart_kek, fields, error).await,
+        );
     }
 
     db.validate_counter_rows(catalog_root_page_id, next_page_id)
@@ -252,4 +267,77 @@ impl<V: Vfs + Clone> Db<V> {
         state.free_list_entries = Some(0);
         self.publish_snapshot(&state);
     }
+}
+
+/// If a `format_version == 1` store fails its first `main.db` page read with
+/// `PageUnverifiable`, probe the raw page as a refuse-only `v0.1.x` envelope
+/// (24-byte header, 50-byte birthless AAD). Returns `FormatVersionUnsupported`
+/// when it verifies, leaving the original corruption error untouched otherwise.
+async fn classify_legacy_format_error<V: Vfs + Clone>(
+    db: &Db<V>,
+    primary_kek: &SecretKey,
+    counterpart_kek: Option<&SecretKey>,
+    fields: &MainDbHeaderFields,
+    error: crate::errors::PagedbError,
+) -> crate::errors::PagedbError {
+    use crate::crypto::Cipher;
+    use crate::crypto::kdf::{derive_dek, derive_ik, derive_mk};
+    use crate::errors::{CorruptionDetail, PagedbError};
+    use crate::pager::format::data_page::is_v0_1_data_page;
+    use crate::pager::structural_header::MAIN_FORMAT_VERSION;
+    use crate::vfs::read_exact_at;
+    use crate::vfs::types::OpenMode;
+
+    if fields.format_version != 1 {
+        return error;
+    }
+    let PagedbError::Corruption(CorruptionDetail::PageUnverifiable {
+        segment_id: None,
+        page_id,
+        ..
+    }) = error
+    else {
+        return error;
+    };
+
+    let Ok(mut file) = db.vfs.open(&db.main_db_path, OpenMode::Read).await else {
+        return error;
+    };
+    let mut raw = vec![0u8; db.page_size];
+    let offset = page_id.saturating_mul(db.page_size as u64);
+    if read_exact_at(&mut file, offset, &mut raw).await.is_err() {
+        return error;
+    }
+    for kek in [Some(primary_kek), counterpart_kek].into_iter().flatten() {
+        let Ok(mk) = derive_mk(kek.as_bytes(), &fields.kek_salt, fields.mk_epoch) else {
+            continue;
+        };
+        let cipher = match db.cipher_id {
+            crate::crypto::CipherId::Aes256Gcm => {
+                let Ok(dek) = derive_dek(&mk, db.realm_id, &db.file_id) else {
+                    continue;
+                };
+                Cipher::new_aes_gcm(&dek)
+            }
+            crate::crypto::CipherId::ChaCha20Poly1305 => {
+                let Ok(dek) = derive_dek(&mk, db.realm_id, &db.file_id) else {
+                    continue;
+                };
+                Cipher::new_chacha20(&dek)
+            }
+            crate::crypto::CipherId::PlaintextMac => {
+                let Ok(ik) = derive_ik(&mk, db.realm_id, &db.file_id) else {
+                    continue;
+                };
+                Cipher::new_plaintext_mac(ik)
+            }
+        };
+        if is_v0_1_data_page(&raw, page_id, db.realm_id, fields.mk_epoch, &cipher) {
+            return PagedbError::FormatVersionUnsupported {
+                stored: fields.format_version,
+                supported: MAIN_FORMAT_VERSION,
+            };
+        }
+    }
+    error
 }

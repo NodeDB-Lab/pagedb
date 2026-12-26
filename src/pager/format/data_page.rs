@@ -213,6 +213,61 @@ pub fn open_data_page(
     Ok(page_kind)
 }
 
+/// Refuse-only check for an intact `v0.1.x` `main.db` data page.
+///
+/// `v0.1.0` used a 24-byte header (no `birth` field) and a 50-byte AAD while
+/// keeping `MAIN_FORMAT_VERSION = 1`. When a `format_version == 1` store fails
+/// its first `v0.2.0` page open with `PageUnverifiable`, open calls this helper
+/// to distinguish an intact `0.1.x` store (`FormatVersionUnsupported`) from
+/// actual damage (`Corruption`). Never admits the page.
+pub(crate) fn is_v0_1_data_page(
+    raw_page: &[u8],
+    page_id: u64,
+    realm_id: crate::RealmId,
+    mk_epoch: u64,
+    cipher: &Cipher,
+) -> bool {
+    const V0_1_HEADER_LEN: usize = 24;
+    if raw_page.len() < V0_1_HEADER_LEN + TAG_LEN + 1 {
+        return false;
+    }
+    let Ok(cipher_id) = CipherId::from_byte(raw_page[OFF_CIPHER_ID]) else {
+        return false;
+    };
+    if cipher_id != cipher.id() {
+        return false;
+    }
+    let Ok(page_kind) = PageKind::from_byte(raw_page[OFF_PAGE_KIND]) else {
+        return false;
+    };
+    let mut epoch_bytes = [0u8; 8];
+    epoch_bytes.copy_from_slice(&raw_page[OFF_MK_EPOCH..OFF_MK_EPOCH + 8]);
+    if u64::from_le_bytes(epoch_bytes) != mk_epoch {
+        return false;
+    }
+    let mut file_id6 = [0u8; 6];
+    file_id6.copy_from_slice(&raw_page[OFF_NONCE..OFF_NONCE + 6]);
+    let mut counter_buf = [0u8; 8];
+    counter_buf[..6].copy_from_slice(&raw_page[OFF_NONCE + 6..OFF_NONCE + 12]);
+    let nonce = Nonce::from_parts(file_id6, u64::from_le_bytes(counter_buf));
+
+    let mut aad50 = [0u8; 50];
+    aad50[0] = cipher_id.as_byte();
+    aad50[1] = page_kind.as_byte();
+    aad50[2..10].copy_from_slice(&mk_epoch.to_le_bytes());
+    aad50[10..18].copy_from_slice(&page_id.to_le_bytes());
+    aad50[18..34].copy_from_slice(&realm_id.0);
+    aad50[34..50].copy_from_slice(&crate::crypto::aad::MAIN_DB_SEGMENT_ID);
+
+    let body_end = raw_page.len() - TAG_LEN;
+    let mut tag = [0u8; TAG_LEN];
+    tag.copy_from_slice(&raw_page[body_end..]);
+    let mut body = raw_page[V0_1_HEADER_LEN..body_end].to_vec();
+    cipher
+        .decrypt_raw_aad(&nonce, &aad50, &mut body, &tag)
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
