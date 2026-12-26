@@ -103,7 +103,12 @@ pub(crate) async fn refresh_anchor_on<F: VfsFile + ?Sized>(
     let offset = cursor.slot.page_id().saturating_mul(page_size_u64);
 
     let mut buf = vec![0u8; page_size];
-    read_header_slot(file, offset, &mut buf).await?;
+    if !read_header_slot(file, offset, &mut buf).await? {
+        return Err(PagedbError::structural_header_invalid(
+            "main.db",
+            "truncated",
+        ));
+    }
 
     let mut fields = decode_main_db_header(&buf, hk, page_size)?;
     if anchor < fields.counter_anchor {

@@ -14,7 +14,7 @@ use crate::pager::format::data_page::{
     extract_page_birth, extract_page_header_ids, extract_page_kind, open_data_page,
 };
 use crate::pager::format::page_kind::PageKind;
-use crate::vfs::{Vfs, read_exact_at};
+use crate::vfs::{Vfs, VfsFile, read_exact_at};
 use crate::{RealmId, Result};
 
 /// How a read resolves the `page_kind` used to build the AAD.
@@ -272,7 +272,26 @@ impl<V: Vfs> Pager<V> {
                 // is not that condition, and retrying it would only mask a
                 // one-shot backend fault.
                 let mut f = file_handle.lock().await;
-                read_exact_at(&mut f.file, page_offset, &mut buf).await?;
+                if let Err(error) = read_exact_at(&mut f.file, page_offset, &mut buf).await {
+                    if matches!(
+                        error,
+                        PagedbError::Io(ref io_err)
+                            if io_err.kind() == std::io::ErrorKind::UnexpectedEof
+                    ) {
+                        let actual_len = f.file.len().await.unwrap_or(0);
+                        let expected_min_len = page_offset.saturating_add(page_size as u64);
+                        return Err(PagedbError::corruption(CorruptionDetail::FileTruncated {
+                            file: if segment_id == MAIN_DB_SEGMENT_ID {
+                                "main.db"
+                            } else {
+                                "segment"
+                            },
+                            actual_len,
+                            expected_min_len,
+                        }));
+                    }
+                    return Err(error);
+                }
             }
 
             // Extract the cipher_id and mk_epoch recorded in this specific page's

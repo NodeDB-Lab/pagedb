@@ -27,10 +27,10 @@ pub(super) async fn select_header<F: VfsFile>(
 ) -> Result<(MainDbHeaderFields, ActiveSlot, bool)> {
     let mut buf_a = vec![0u8; page_size];
     let mut buf_b = vec![0u8; page_size];
-    read_header_slot(file, 0, &mut buf_a).await?;
+    let first_complete = read_header_slot(file, 0, &mut buf_a).await?;
     let page_size_u64 = u64::try_from(page_size)
         .map_err(|_| PagedbError::Io(std::io::Error::other("page_size > u64")))?;
-    read_header_slot(file, page_size_u64, &mut buf_b).await?;
+    let second_complete = read_header_slot(file, page_size_u64, &mut buf_b).await?;
 
     // Before deriving anything, settle the questions a MAC can only answer
     // as "unverifiable" — and that a caller would then reasonably read as
@@ -81,7 +81,13 @@ pub(super) async fn select_header<F: VfsFile>(
         // store" is not decidable from the MAC — but it is decidable from the
         // framing around it, and the two demand opposite reactions from the
         // operator.
-        (None, None) => Err(unverifiable_header_cause(&buf_a, &buf_b, page_size)),
+        (None, None) => Err(unverifiable_header_cause(
+            &buf_a,
+            first_complete,
+            &buf_b,
+            second_complete,
+            page_size,
+        )),
     }
 }
 

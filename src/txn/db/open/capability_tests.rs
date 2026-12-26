@@ -38,7 +38,7 @@ async fn contents(vfs: &MemVfs) -> Vec<u8> {
 async fn set_slot(vfs: &MemVfs, slot: usize, seq: u64, unknown: bool, authentic: bool) {
     let mut file = vfs.open("/main.db", OpenMode::Read).await.unwrap();
     let mut bytes = vec![0; PAGE];
-    read_header_slot(&mut file, (slot * PAGE) as u64, &mut bytes)
+    let _ = read_header_slot(&mut file, (slot * PAGE) as u64, &mut bytes)
         .await
         .unwrap();
     let salt: [u8; 16] = bytes[32..48].try_into().unwrap();

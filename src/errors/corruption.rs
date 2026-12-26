@@ -78,6 +78,15 @@ pub enum CorruptionDetail {
         realm_id: RealmId,
         segment_id: [u8; 16],
     },
+    /// A store file is shorter than the header or page offset requires.
+    ///
+    /// Distinct from a wrong key or a generic I/O error: truncation is damage
+    /// to the file itself, and the failed open leaves the file untouched.
+    FileTruncated {
+        file: &'static str,
+        actual_len: u64,
+        expected_min_len: u64,
+    },
     /// No copy of the main.db A/B structural header could be verified, so the
     /// database has no trustworthy root to open from.
     ///

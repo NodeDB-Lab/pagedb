@@ -82,17 +82,23 @@ pub(crate) fn check_format_version(slot_a: &[u8], slot_b: &[u8]) -> Result<()> {
 
 /// Classify a store whose every header slot failed to verify.
 ///
-/// A slot still carrying the pagedb magic and a well-formed frame is a pagedb
-/// header the supplied key did not open — recoverable, and it must not read as
-/// damage. A slot that is not is genuinely unusable. Reporting
-/// [`PagedbError::KeyMismatch`] whenever *either* slot still looks like ours is
-/// the deliberately conservative direction: naming damage as a key problem
-/// costs a retry, while naming a key problem as damage costs a database.
+/// A slot that was cut short by `UnexpectedEof` is truncation damage and must
+/// never be reported as [`PagedbError::KeyMismatch`], even if its prefix still
+/// carries `MAGIC_MAIN` and a zero-padded tail.
+///
+/// Otherwise, a complete slot still carrying the pagedb magic and a well-formed
+/// frame is a pagedb header the supplied key did not open — recoverable, and it
+/// must not read as damage.
 pub(crate) fn unverifiable_header_cause(
     slot_a: &[u8],
+    first_complete: bool,
     slot_b: &[u8],
+    second_complete: bool,
     page_size: usize,
 ) -> PagedbError {
+    if !first_complete || !second_complete {
+        return PagedbError::corruption(crate::errors::CorruptionDetail::HeaderUnverifiable);
+    }
     let framed = |slot: &[u8]| -> bool {
         slot.len() == page_size
             && slot[..8] == MAGIC_MAIN
