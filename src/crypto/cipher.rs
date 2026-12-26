@@ -143,11 +143,23 @@ impl Cipher {
         body: &mut [u8],
         tag: &[u8; TAG_LEN],
     ) -> Result<()> {
+        self.decrypt_raw_aad(nonce, aad.as_bytes(), body, tag)
+    }
+
+    /// Variant of [`Self::decrypt`] taking raw AAD bytes (used by the
+    /// refuse-only `v0.1.x` 50-byte AAD layout probe on open).
+    pub(crate) fn decrypt_raw_aad(
+        &self,
+        nonce: &Nonce,
+        aad: &[u8],
+        body: &mut [u8],
+        tag: &[u8; TAG_LEN],
+    ) -> Result<()> {
         match self {
             Self::PlaintextMac(ik) => {
                 let mut mac = <HmacSha256 as Mac>::new_from_slice(ik.as_bytes())
                     .map_err(|_| PagedbError::Io(std::io::Error::other("hmac key length")))?;
-                mac.update(aad.as_bytes());
+                mac.update(aad);
                 mac.update(body);
                 let full = mac.finalize().into_bytes();
                 // Constant-time compare on the first 16 bytes.
@@ -159,14 +171,55 @@ impl Cipher {
             Self::Aes256Gcm(c) => {
                 let n: &aes_gcm::Nonce<aes_gcm::aes::cipher::consts::U12> = nonce.as_aead_nonce();
                 let tag_obj = aes_gcm::Tag::from_slice(tag);
-                c.decrypt_in_place_detached(n, aad.as_bytes(), body, tag_obj)
+                c.decrypt_in_place_detached(n, aad, body, tag_obj)
                     .map_err(|_| PagedbError::ChecksumFailure)
             }
             Self::ChaCha20Poly1305(c) => {
                 let n: &chacha20poly1305::Nonce = nonce.as_chacha_nonce();
                 let tag_obj = chacha20poly1305::Tag::from_slice(tag);
-                c.decrypt_in_place_detached(n, aad.as_bytes(), body, tag_obj)
+                c.decrypt_in_place_detached(n, aad, body, tag_obj)
                     .map_err(|_| PagedbError::ChecksumFailure)
+            }
+        }
+    }
+
+    /// Encrypt `body` in place using raw AAD bytes (test-only helper for
+    /// synthesizing `v0.1.x` 50-byte AAD pages).
+    #[cfg(test)]
+    pub(crate) fn encrypt_raw_aad(
+        &self,
+        nonce: &Nonce,
+        aad: &[u8],
+        body: &mut [u8],
+    ) -> Result<[u8; TAG_LEN]> {
+        match self {
+            Self::PlaintextMac(ik) => {
+                let mut mac = <HmacSha256 as Mac>::new_from_slice(ik.as_bytes())
+                    .map_err(|_| PagedbError::Io(std::io::Error::other("hmac key length")))?;
+                mac.update(aad);
+                mac.update(body);
+                let full = mac.finalize().into_bytes();
+                let mut out = [0u8; TAG_LEN];
+                out.copy_from_slice(&full[..TAG_LEN]);
+                Ok(out)
+            }
+            Self::Aes256Gcm(c) => {
+                let n: &aes_gcm::Nonce<aes_gcm::aes::cipher::consts::U12> = nonce.as_aead_nonce();
+                let tag = c
+                    .encrypt_in_place_detached(n, aad, body)
+                    .map_err(|_| PagedbError::ChecksumFailure)?;
+                let mut out = [0u8; TAG_LEN];
+                out.copy_from_slice(&tag);
+                Ok(out)
+            }
+            Self::ChaCha20Poly1305(c) => {
+                let n: &chacha20poly1305::Nonce = nonce.as_chacha_nonce();
+                let tag = c
+                    .encrypt_in_place_detached(n, aad, body)
+                    .map_err(|_| PagedbError::ChecksumFailure)?;
+                let mut out = [0u8; TAG_LEN];
+                out.copy_from_slice(&tag);
+                Ok(out)
             }
         }
     }

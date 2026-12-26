@@ -274,7 +274,7 @@ async fn cancelled_commit_impl<V: Vfs + Clone>(vfs: V) {
         // Poll the commit future exactly `k` times, then drop it, modelling a
         // shutdown that cancels the in-flight commit at that await point.
         let completed = {
-            let mut fut = Box::pin(w.commit());
+            let mut fut = std::pin::pin!(w.commit());
             let mut completed = None;
             for _ in 0..k {
                 let poll = futures_poll_once(fut.as_mut()).await;

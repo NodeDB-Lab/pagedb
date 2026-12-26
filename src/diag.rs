@@ -300,6 +300,10 @@ mod imp {
                 "pagedb.corruption.foreign_segment",
                 "ForeignSegment".to_owned(),
             ),
+            CorruptionDetail::FileTruncated { file, .. } => (
+                "pagedb.corruption.file_truncated",
+                format!("FileTruncated:file={file}"),
+            ),
             CorruptionDetail::FooterUnverifiable { .. } => (
                 "pagedb.corruption.footer_unverifiable",
                 "FooterUnverifiable".to_owned(),

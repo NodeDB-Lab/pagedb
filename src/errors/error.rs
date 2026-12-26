@@ -173,8 +173,9 @@ pub enum PagedbError {
     /// release needs migrating, not discarding; a store from a *newer* release
     /// needs a newer build.
     #[error(
-        "store is at on-disk format version {stored}; this build reads version {supported} — \
-         the store was not modified, see the release notes for the migration path"
+        "store uses an unsupported on-disk layout (format version {stored}; this build reads \
+         version {supported}) — the store was not modified, see the release notes for the \
+         migration path"
     )]
     FormatVersionUnsupported { stored: u16, supported: u16 },
 

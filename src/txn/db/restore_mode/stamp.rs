@@ -72,11 +72,12 @@ async fn stamp_slots<V: Vfs>(
         .map_err(|_| PagedbError::Io(std::io::Error::other("page_size > u64")))?;
     let mut buf_a = vec![0u8; page_size];
     let mut buf_b = vec![0u8; page_size];
-    {
+    let (first_complete, second_complete) = {
         let mut file = vfs.open(path, OpenMode::Read).await?;
-        read_header_slot(&mut file, 0, &mut buf_a).await?;
-        read_header_slot(&mut file, slot_b_offset, &mut buf_b).await?;
-    }
+        let first = read_header_slot(&mut file, 0, &mut buf_a).await?;
+        let second = read_header_slot(&mut file, slot_b_offset, &mut buf_b).await?;
+        (first, second)
+    };
 
     let mut selected: Option<(MainDbHeaderFields, DerivedKey)> = None;
     for buf in [&buf_a, &buf_b] {
@@ -92,7 +93,11 @@ async fn stamp_slots<V: Vfs>(
     }
     let Some((mut fields, hk)) = selected else {
         return Err(super::super::open::header_probe::unverifiable_header_cause(
-            &buf_a, &buf_b, page_size,
+            &buf_a,
+            first_complete,
+            &buf_b,
+            second_complete,
+            page_size,
         ));
     };
 

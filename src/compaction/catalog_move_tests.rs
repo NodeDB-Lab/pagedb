@@ -265,7 +265,11 @@ async fn assert_apply_reads_correctly(catalog_move: CatalogMove, restored: Resto
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_follower_restored_after_a_rekey_applies_its_first_delta() {
-    assert_apply_reads_correctly(CatalogMove::Rekey, Restored::AfterMove).await;
+    Box::pin(assert_apply_reads_correctly(
+        CatalogMove::Rekey,
+        Restored::AfterMove,
+    ))
+    .await;
 }
 
 /// The producer's rebuild turned the orphan into a free zero hole. The next commits
@@ -317,24 +321,40 @@ async fn a_follower_restored_after_a_rekey_over_an_orphan_applies_a_delta_that_d
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_follower_restored_after_a_quota_write_applies_its_first_delta() {
-    assert_apply_reads_correctly(CatalogMove::Quotas, Restored::AfterMove).await;
+    Box::pin(assert_apply_reads_correctly(
+        CatalogMove::Quotas,
+        Restored::AfterMove,
+    ))
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_follower_restored_before_a_quota_write_applies_across_it() {
-    assert_apply_reads_correctly(CatalogMove::Quotas, Restored::BeforeMove).await;
+    Box::pin(assert_apply_reads_correctly(
+        CatalogMove::Quotas,
+        Restored::BeforeMove,
+    ))
+    .await;
 }
 
 /// The repack bumped the commit id and wrote no row, so the export needs the row
 /// the next commit backfills.
 #[tokio::test(flavor = "current_thread")]
 async fn a_follower_restored_after_a_segment_repack_applies_its_first_delta() {
-    assert_apply_reads_correctly(CatalogMove::SegmentRepack, Restored::AfterMove).await;
+    Box::pin(assert_apply_reads_correctly(
+        CatalogMove::SegmentRepack,
+        Restored::AfterMove,
+    ))
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_follower_restored_before_a_segment_repack_applies_across_it() {
-    assert_apply_reads_correctly(CatalogMove::SegmentRepack, Restored::BeforeMove).await;
+    Box::pin(assert_apply_reads_correctly(
+        CatalogMove::SegmentRepack,
+        Restored::BeforeMove,
+    ))
+    .await;
 }
 
 /// A record the base already holds byte for byte writes nothing.
