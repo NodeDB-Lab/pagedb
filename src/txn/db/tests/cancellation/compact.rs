@@ -84,9 +84,12 @@ async fn compact_dropped_before_the_rename_leaves_the_next_commit_off_the_live_p
         sizing.wait_until_parked().await;
         sizing.release();
         first_flush.wait_until_parked().await;
-        assert!(
-            dirty_page_count(&db) > 0,
-            "setup error: the repack reached its flush with nothing dirty"
+        // Build scratch writes strictly into its isolated scratch pager, never
+        // dirtying the live pager's buffer pool.
+        assert_eq!(
+            dirty_page_count(&db),
+            0,
+            "isolated scratch pager must never dirty the live pager cache"
         );
     })
     .await;

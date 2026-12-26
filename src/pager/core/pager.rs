@@ -54,12 +54,12 @@ pub struct Pager<V: Vfs> {
     /// in-flight read that can still read the file the handle opened.
     pub(super) retired_main_handles: parking_lot::Mutex<Vec<WeakCachedFile<V::File>>>,
     pub(super) dek_lru: parking_lot::Mutex<DekLru>,
-    pub(super) main_nonce: parking_lot::Mutex<MainDbNonceGen>,
+    pub(super) main_nonce: Arc<parking_lot::Mutex<MainDbNonceGen>>,
     /// Header key and A/B cursor for the live `main.db`, installed by the owning
     /// `Db` once its header has been read (or bootstrapped). `None` on a handle
     /// that never writes a main.db header — a read-only image view — which is
     /// also a handle that never issues a main.db nonce.
-    pub(super) live_header: parking_lot::Mutex<Option<LiveHeader>>,
+    pub(super) live_header: Arc<parking_lot::Mutex<Option<LiveHeader>>>,
     /// Per-journal-sidecar nonce generators. Each apply allocates a fresh,
     /// never-reused `journal_id`, so a generator seeded from that id never
     /// collides with another journal's nonces under one key.
@@ -115,8 +115,8 @@ impl<V: Vfs + Clone> Pager<V> {
         let main_nonce = MainDbNonceGen::new(&cfg.main_db_file_id, cfg.anchor_budget);
         Self {
             dek_lru: parking_lot::Mutex::new(DekLru::with_capacity(cfg.dek_lru_capacity)),
-            main_nonce: parking_lot::Mutex::new(main_nonce),
-            live_header: parking_lot::Mutex::new(None),
+            main_nonce: Arc::new(parking_lot::Mutex::new(main_nonce)),
+            live_header: Arc::new(parking_lot::Mutex::new(None)),
             journal_nonces: parking_lot::Mutex::new(BTreeMap::new()),
             files: AsyncMutex::new(BTreeMap::new()),
             handle_generation: AtomicU64::new(0),
@@ -128,6 +128,44 @@ impl<V: Vfs + Clone> Pager<V> {
             scoped_birth: AtomicU64::new(NO_SCOPE),
             keyring: self.keyring.duplicate(),
             observer_retry_count: self.observer_retry_count,
+            #[cfg(test)]
+            anchor_test_fault: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            fail_next_header_before_write: AtomicBool::new(false),
+            vfs: self.vfs.clone(),
+            cfg,
+        }
+    }
+    /// An isolated writable scratch Pager for compaction `build_scratch`.
+    ///
+    /// It owns a separate buffer pool so compacted pages never collide with
+    /// source pages or block concurrent readers on the live pager, while
+    /// **sharing** `main_nonce` and `live_header` so AEAD nonces are never
+    /// reused and anchor refreshes advance the live A/B header cursor.
+    pub(crate) fn open_scratch_pager(&self, scoped_birth: u64) -> Self {
+        let cfg = self.cfg.clone();
+        let inner = Arc::new(PagerInner {
+            buffer_pool: parking_lot::Mutex::new(PageCache::with_capacity(cfg.buffer_pool_pages)),
+            segment_cache: parking_lot::Mutex::new(PageCache::with_capacity(1)),
+            buffer_pool_hits: AtomicU64::new(0),
+            buffer_pool_misses: AtomicU64::new(0),
+            metrics_enabled: false,
+        });
+        Self {
+            dek_lru: parking_lot::Mutex::new(DekLru::with_capacity(cfg.dek_lru_capacity)),
+            main_nonce: Arc::clone(&self.main_nonce),
+            live_header: Arc::clone(&self.live_header),
+            journal_nonces: parking_lot::Mutex::new(BTreeMap::new()),
+            files: AsyncMutex::new(BTreeMap::new()),
+            handle_generation: AtomicU64::new(0),
+            retired_main_handles: parking_lot::Mutex::new(Vec::new()),
+            inner,
+            active_epoch: AtomicU64::new(self.active_epoch.load(AtomOrd::SeqCst)),
+            read_only: AtomicBool::new(false),
+            published_birth: AtomicU64::new(self.published_birth.load(AtomOrd::SeqCst)),
+            scoped_birth: AtomicU64::new(scoped_birth),
+            keyring: self.keyring.duplicate(),
+            observer_retry_count: 0,
             #[cfg(test)]
             anchor_test_fault: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -221,8 +259,8 @@ impl<V: Vfs> Pager<V> {
         let observer_retry_count = cfg.observer_retry_count;
         Ok(Self {
             dek_lru: parking_lot::Mutex::new(DekLru::with_capacity(cfg.dek_lru_capacity)),
-            main_nonce: parking_lot::Mutex::new(main_nonce),
-            live_header: parking_lot::Mutex::new(None),
+            main_nonce: Arc::new(parking_lot::Mutex::new(main_nonce)),
+            live_header: Arc::new(parking_lot::Mutex::new(None)),
             journal_nonces: parking_lot::Mutex::new(BTreeMap::new()),
             files: AsyncMutex::new(BTreeMap::new()),
             handle_generation: AtomicU64::new(0),

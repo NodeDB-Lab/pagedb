@@ -235,6 +235,9 @@ pub struct Db<V: Vfs + Clone> {
     pub(crate) reader_table: ReaderTableRole<V>,
     #[cfg(test)]
     pub(crate) visibility_test_hook: parking_lot::Mutex<Option<Arc<VisibilityTestHook>>>,
+    /// Saved catalog cursor for resumable budgeted segment compaction in
+    /// `compact_step`. `None` starts a fresh pass from the first segment.
+    pub(crate) compaction_segment_cursor: parking_lot::Mutex<Option<Vec<u8>>>,
     #[cfg(test)]
     pub(crate) rekey_test_fault: parking_lot::Mutex<Option<RekeyTestFault>>,
     #[cfg(test)]

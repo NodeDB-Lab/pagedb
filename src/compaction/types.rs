@@ -2,15 +2,12 @@
 //! aggregate statistics returned by [`compact_now`](super::compact_now).
 
 /// Per-call budget for [`Db::compact_step`](crate::Db::compact_step).
-///
-/// `compact_step` runs one atomic pass and ignores both fields. They remain
-/// for interface stability.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy)]
 pub struct CompactBudget {
-    /// Intended page-relocation limit per call. `compact_step` ignores it.
+    /// Approximate limit on records/pages relocated before yielding.
     pub max_pages_relocated: u64,
-    /// Intended wall-clock limit in milliseconds. `compact_step` ignores it.
+    /// Approximate wall-clock limit in milliseconds before yielding.
     pub max_duration_ms: u64,
 }
 

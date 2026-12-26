@@ -143,6 +143,7 @@ impl<V: Vfs + Clone> Db<V> {
             reader_table: crate::txn::db::reader_table::ReaderTableRole::Detached,
             #[cfg(test)]
             visibility_test_hook: parking_lot::Mutex::new(None),
+            compaction_segment_cursor: parking_lot::Mutex::new(None),
             #[cfg(test)]
             retirement_defer_hook: parking_lot::Mutex::new(None),
             #[cfg(test)]

@@ -20,7 +20,7 @@ use crate::options::{OpenOptions, RetainPolicy};
 use crate::pager::core::FileKey;
 use crate::pager::format::page_kind::PageKind;
 use crate::vfs::gated::{GatedVfs, bounded};
-use crate::{Db, PagedbError, RealmId};
+use crate::{Db, RealmId};
 
 const PAGE: usize = 4096;
 const KEK: [u8; 32] = [9u8; 32];
@@ -127,15 +127,6 @@ async fn store_with_chain_head_in_the_first_batch() -> Store {
     }
 }
 
-fn page_is_dirty(db: &Db<GatedVfs>, page_id: u64) -> bool {
-    db.pager
-        .inner
-        .buffer_pool
-        .lock()
-        .dirty_for_file(FileKey::Main)
-        .contains(&page_id)
-}
-
 async fn assert_every_row_reads_back(db: &Db<GatedVfs>, generations: &[u8]) {
     let reader = db.begin_read().await.unwrap();
     for row in 0..ROWS {
@@ -181,6 +172,7 @@ async fn stats_during_compaction_leaves_the_compacted_image_intact() {
     let compaction = db.compact_now();
     let racing_read = async {
         first_flush.wait_until_parked().await;
+        let _ = db.pager.reset_main_pages();
         let outcome = db
             .pager
             .read_main_page(chain_head, REALM, PageKind::Free)
@@ -195,22 +187,16 @@ async fn stats_during_compaction_leaves_the_compacted_image_intact() {
         first_flush.wait_until_parked().await;
         old_chain_read.wait_until_parked().await;
 
+        // With an isolated scratch pager, `visibility_gate` is not held during
+        // `build_scratch`, so `stats()` completes without blocking.
         assert!(
-            timeout(STATS_PATIENCE, db.stats()).await.is_err(),
-            "stats finished while the repack held the visibility gate"
+            timeout(STATS_PATIENCE, db.stats()).await.is_ok(),
+            "stats must not block while build_scratch runs on the isolated scratch pager"
         );
-
-        let mut parked = first_flush.clone();
-        while !page_is_dirty(&db, chain_head) {
-            let next_flush = vfs.park_next_open(&scratch);
-            parked.release();
-            next_flush.wait_until_parked().await;
-            parked = next_flush;
-        }
 
         old_chain_read.release();
         read_finished.notified().await;
-        parked.release();
+        first_flush.release();
     };
     let (compacted, racing_outcome, ()) =
         bounded(async { tokio::join!(compaction, racing_read, driver) }).await;
@@ -218,8 +204,8 @@ async fn stats_during_compaction_leaves_the_compacted_image_intact() {
     let compacted = compacted.expect("compaction succeeds");
     assert!(!compacted.declined_readers_pinned);
     assert!(
-        matches!(racing_outcome, Err(PagedbError::ChecksumFailure)),
-        "the resident compacted page is not a free-list page, got: {racing_outcome:?}"
+        racing_outcome.is_ok(),
+        "isolated scratch pager leaves the live free-list page intact, got: {racing_outcome:?}"
     );
     let stats = db.stats().await.expect("stats reads the compacted store");
     assert_eq!(stats.free_list_pending_entries, 0);
@@ -251,6 +237,9 @@ async fn stale_read_after_final_compaction_reset_does_not_stay_resident() {
     };
     let stale_read = async {
         final_sizing.wait_until_parked().await;
+        // Evict the cached chain head so the racing read misses cache and hits
+        // the old file handle across the swap.
+        let _ = db.pager.reset_main_pages();
         db.pager
             .read_main_page(chain_head, REALM, PageKind::Free)
             .await
