@@ -1,10 +1,10 @@
 //! Budgeted compaction exposed under the [`compact_step`] entry point.
 //!
-//! Each call checks [`CompactBudget`] between bounded `stream_dense_tree`
-//! batches during a `main.db` repack and between segment repacks. If the
-//! budget expires mid-`main.db` repack, the scratch file is discarded cleanly
-//! and `more_work = true` is returned. Between segments the catalog cursor is
-//! saved so the next call resumes where the previous call stopped.
+//! Each call runs any needed `main.db` dense repack atomically to completion
+//! on an isolated scratch pager sharing the live nonce generator (leaving
+//! concurrent readers unblocked during the rewrite), then repacks segments
+//! incrementally under [`CompactBudget`]. Between segments the catalog cursor
+//! is saved so the next call resumes where the previous call stopped.
 
 use crate::Result;
 use crate::txn::db::Db;
