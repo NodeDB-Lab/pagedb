@@ -44,11 +44,11 @@ This constrains the bytes on disk, not the release cadence: bug fixes, performan
 
 ## Current state
 
-|                        |                                                            |
-| ---------------------- | ---------------------------------------------------------- |
-| Released version       | none yet — `0.1.0` is the first                            |
-| On-disk format version | 1 (`main.db` header, segment header, segment footer)       |
-| Format frozen for      | the `0.1.x` line                                           |
-| Migration tool         | not needed yet; ships with the first format-changing minor |
+|                        |                                                                                                   |
+| ---------------------- | ------------------------------------------------------------------------------------------------- |
+| Released version       | `0.2.0`                                                                                           |
+| On-disk format version | 1 (`main.db` header, segment header, segment footer; `0.2.0` expanded data-page header 24→32 B)  |
+| Format frozen for      | the `0.2.x` line (the next format change must bump `MAIN_FORMAT_VERSION`/`SEGMENT_FORMAT_VERSION` to 2) |
+| Migration tool         | not needed yet; `0.1.x` stores fail open with `FormatVersionUnsupported` rather than corruption   |
 
 Stores written by a `0.1.0-beta` pre-release are not readable by `0.1.0`. The format moved during the pre-release series; the guarantees above begin at `0.1.0`.
