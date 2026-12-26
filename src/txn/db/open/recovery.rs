@@ -17,19 +17,7 @@ pub(super) async fn recover_open_state<V: Vfs + Clone>(
     fields: &MainDbHeaderFields,
 ) -> Result<()> {
     let capabilities = db.mode.open_capabilities();
-    let admission = match db.admit_rekey_recovery(primary_kek, counterpart_kek).await {
-        Ok(admission) => admission,
-        Err(error) => {
-            return Err(classify_legacy_format_error(
-                db,
-                primary_kek,
-                counterpart_kek,
-                fields,
-                error,
-            )
-            .await);
-        }
-    };
+    let admission = admit_or_classify(db, primary_kek, counterpart_kek, fields).await?;
 
     if fields.apply_journal_root_page_id != 0 || fields.apply_journal_root_version != 0 {
         if !capabilities.applies_interrupted_apply() {
@@ -266,6 +254,20 @@ impl<V: Vfs + Clone> Db<V> {
         state.free_list_root_page_id = 0;
         state.free_list_entries = Some(0);
         self.publish_snapshot(&state);
+    }
+}
+
+async fn admit_or_classify<V: Vfs + Clone>(
+    db: &Db<V>,
+    primary_kek: &SecretKey,
+    counterpart_kek: Option<&SecretKey>,
+    fields: &MainDbHeaderFields,
+) -> Result<RekeyAdmission> {
+    match db.admit_rekey_recovery(primary_kek, counterpart_kek).await {
+        Ok(admission) => Ok(admission),
+        Err(error) => {
+            Err(classify_legacy_format_error(db, primary_kek, counterpart_kek, fields, error).await)
+        }
     }
 }
 
