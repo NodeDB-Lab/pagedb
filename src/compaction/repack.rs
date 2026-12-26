@@ -23,7 +23,10 @@ use crate::txn::db::{Db, WriterState};
 use crate::vfs::types::OpenMode;
 use crate::vfs::{Vfs, VfsFile, remove_file_if_present};
 
-use super::helpers::{HeaderFieldsParams, make_header_fields, stream_dense_tree};
+use super::helpers::{
+    BudgetClock, HeaderFieldsParams, StreamArgs, make_header_fields, stream_dense_tree,
+};
+use super::types::CompactBudget;
 
 /// Pages 0-3 of a `main.db` are the A/B headers and their spare slots; data
 /// pages start above them, so a compacted image does too.
@@ -33,6 +36,7 @@ const RESERVED_PAGES: u64 = 4;
 pub(super) struct RepackOutcome {
     pub pages_reclaimed: u64,
     pub bytes_truncated: u64,
+    pub declined_readers_pinned: bool,
 }
 
 /// The compacted layout built in the scratch file, awaiting the atomic rename.
@@ -52,19 +56,16 @@ fn scratch_path(db: &Db<impl Vfs + Clone>) -> String {
     format!("{}.compact", db.main_db_path)
 }
 
-/// Rebuild the main + catalog trees into a dense, low-addressed layout, crash-
-/// atomically (see module docs). On success `state` points at the compacted
-/// layout. On failure the partially built scratch and the never-persisted cache
-/// pages are discarded and `state`/main.db are left untouched.
-///
-/// A caller can drop this future at any await. Before the rename, the guard below
-/// drops the compacted pages from the cache. The partial scratch stays on disk,
-/// and the next run or the next open removes it. From the rename on, the guard in
-/// `commit_swap` poisons the handle.
+/// Rebuild the main + catalog trees into a dense, low-addressed layout using
+/// an isolated scratch pager sharing `db.pager`'s nonce generator and header
+/// binding. `visibility_gate.write()` is acquired only for `commit_swap` (when
+/// `existing_visibility` is `None`), keeping concurrent readers unblocked
+/// during `build_scratch`.
 pub(super) async fn atomic_dense_repack<V: Vfs + Clone>(
     db: &Db<V>,
     state: &mut WriterState,
-    visibility: &tokio::sync::RwLockWriteGuard<'_, ()>,
+    existing_visibility: Option<&tokio::sync::RwLockWriteGuard<'_, ()>>,
+    budget: Option<(CompactBudget, BudgetClock)>,
 ) -> Result<RepackOutcome> {
     let scratch = scratch_path(db);
     let removal = db.pager.file_removal();
@@ -75,30 +76,52 @@ pub(super) async fn atomic_dense_repack<V: Vfs + Clone>(
     // The rename below releases the old file. Secure delete names it first.
     let wipe = db.stage_replaced_image_wipe().await?;
 
-    // Compacted pages sit in the cache under source page ids. They must not
-    // answer a source read, and a dirty one must not reach the live file.
-    let unpublished = db.discard_unpublished_pages_on_drop();
-    // Every compacted page records the commit the swap publishes. The pass
-    // declines while a reader is registered, so no reader of this handle holds
-    // an older commit over the compacted image.
-    let _births = db
-        .pager
-        .birth_scope(state.latest_commit_id.saturating_add(1));
-    match build_scratch(db, state, &scratch).await {
-        Ok(pending) => {
-            let outcome = commit_swap(db, state, visibility, &scratch, pending).await;
-            // The swap either reset the cache itself or poisoned the handle.
-            unpublished.disarm();
+    // Every compacted page records the commit the swap publishes. The scratch
+    // pager has an isolated buffer pool (never touching live cached pages) and
+    // shares `db.pager.main_nonce` + `live_header` so AEAD nonces never repeat.
+    let scratch_pager = std::sync::Arc::new(
+        db.pager
+            .open_scratch_pager(state.latest_commit_id.saturating_add(1)),
+    );
+    match Box::pin(build_scratch(db, state, &scratch_pager, &scratch, budget)).await {
+        Ok(Some(pending)) => {
+            let outcome = if let Some(visibility) = existing_visibility {
+                commit_swap(db, state, visibility, &scratch, pending).await
+            } else {
+                let visibility = db.visibility_gate.write().await;
+                let has_readers = !db.tracked_readers.lock().is_empty();
+                if has_readers {
+                    drop(visibility);
+                    db.discard_staged_image_wipe(wipe).await;
+                    if let Err(error) = remove_file_if_present(&*db.vfs, &scratch, removal).await {
+                        tracing::warn!(%error, "compaction scratch stayed; the next open removes it");
+                    }
+                    return Ok(RepackOutcome {
+                        pages_reclaimed: 0,
+                        bytes_truncated: 0,
+                        declined_readers_pinned: true,
+                    });
+                }
+                commit_swap(db, state, &visibility, &scratch, pending).await
+            };
             if outcome.is_ok() {
                 db.finish_replaced_image_wipe(wipe).await;
             }
             outcome
         }
+        Ok(None) => {
+            // Budget expired between batches; scratch is discarded cleanly.
+            db.discard_staged_image_wipe(wipe).await;
+            if let Err(error) = remove_file_if_present(&*db.vfs, &scratch, removal).await {
+                tracing::warn!(%error, "compaction scratch stayed; the next open removes it");
+            }
+            Ok(RepackOutcome {
+                pages_reclaimed: 0,
+                bytes_truncated: 0,
+                declined_readers_pinned: false,
+            })
+        }
         Err(e) => {
-            // Nothing was written to main.db. The old tree reads back from disk
-            // once the cache drops the compacted pages. The caller receives the
-            // original error.
-            drop(unpublished);
             db.discard_staged_image_wipe(wipe).await;
             if let Err(error) = remove_file_if_present(&*db.vfs, &scratch, removal).await {
                 tracing::warn!(%error, "compaction scratch stayed; the next open removes it");
@@ -108,28 +131,19 @@ pub(super) async fn atomic_dense_repack<V: Vfs + Clone>(
     }
 }
 
-/// Build the compacted trees into `scratch` (a complete, bit-identical main.db)
-/// without touching the live main.db or `state`. Returns the layout to be
-/// swapped in.
-///
-/// The source is streamed in bounded batches into a push-style bulk loader and
-/// the compacted pages are flushed to `scratch` as they accumulate, so what the
-/// repack holds resident is one batch of source records, one leaf, and one
-/// internal node per level — never the dataset or the new tree. The scratch
-/// header is still written last, after the final flush, so the rename stays the
-/// only commit point: an interrupted repack leaves a scratch file that describes
-/// nothing.
+/// Build the compacted trees into `scratch` using `scratch_pager`. Returns
+/// `Ok(None)` if `budget` expired between bounded batches.
 pub(super) async fn build_scratch<V: Vfs + Clone>(
     db: &Db<V>,
     state: &WriterState,
+    scratch_pager: &std::sync::Arc<crate::pager::Pager<V>>,
     scratch: &str,
-) -> Result<PendingSwap> {
+    budget: Option<(CompactBudget, BudgetClock)>,
+) -> Result<Option<PendingSwap>> {
     let old_next = state.next_page_id;
 
     // Pre-size and zero the reserved header/spare pages (0-3, including the
-    // unused B header slot) before anything is flushed, so the scratch is a
-    // well-defined main.db image from its first byte and the streamed data pages
-    // simply extend it.
+    // unused B header slot) before anything is flushed.
     {
         let mut f = db.vfs.open(scratch, OpenMode::CreateOrOpen).await?;
         f.set_len(RESERVED_PAGES.saturating_mul(db.page_size as u64))
@@ -137,48 +151,86 @@ pub(super) async fn build_scratch<V: Vfs + Clone>(
         f.sync().await?;
     }
 
-    // Stream the live data into dense trees starting above the reserved pages.
-    // These writes land in the pager cache as dirty main pages and are flushed
-    // to the scratch file in bounded rounds, never to main.db.
     let mut new_main = BTree::open(
-        db.pager.clone(),
+        scratch_pager.clone(),
         db.realm_id,
         0,
         RESERVED_PAGES,
         db.page_size,
     );
-    stream_dense_tree(
+    if stream_dense_tree(
         db,
-        scratch,
-        state.root_page_id,
-        old_next,
+        scratch_pager,
+        StreamArgs {
+            scratch,
+            source_root: state.root_page_id,
+            source_next: old_next,
+            budget,
+        },
         &mut new_main,
         |_| true,
     )
-    .await?;
+    .await?
+    .is_none()
+    {
+        return Ok(None);
+    }
     let new_root = new_main.root_page_id();
     let after_main = new_main.next_page_id();
 
-    // Drop the compaction watermark row: a fully repacked tree is compact, so
-    // any resumable `compact_step` state is stale and must not carry forward.
-    // Free pages live in the durable free-list chain (reset separately by the
-    // repack), not in the catalog, so nothing else needs filtering here.
     let cs_prefix = crate::catalog::codec::CatalogRowKind::CompactionState as u8;
-    let mut new_cat = BTree::open(db.pager.clone(), db.realm_id, 0, after_main, db.page_size);
-    stream_dense_tree(
+    let mut new_cat = BTree::open(
+        scratch_pager.clone(),
+        db.realm_id,
+        0,
+        after_main,
+        db.page_size,
+    );
+    if stream_dense_tree(
         db,
-        scratch,
-        state.catalog_root_page_id,
-        old_next,
+        scratch_pager,
+        StreamArgs {
+            scratch,
+            source_root: state.catalog_root_page_id,
+            source_next: old_next,
+            budget,
+        },
         &mut new_cat,
         |key: &[u8]| key.first() != Some(&cs_prefix),
     )
-    .await?;
+    .await?
+    .is_none()
+    {
+        return Ok(None);
+    }
     let new_cat_root = new_cat.root_page_id();
     let new_next = new_cat.next_page_id();
 
-    // Grow the scratch to the exact compacted length. The streamed flushes have
-    // already written every page below `new_next`, so this only ever extends.
+    let pending = finalize_scratch_header(
+        db,
+        state,
+        scratch_pager,
+        scratch,
+        new_root,
+        new_cat_root,
+        new_next,
+        old_next,
+    )
+    .await?;
+    Ok(Some(pending))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_scratch_header<V: Vfs + Clone>(
+    db: &Db<V>,
+    state: &WriterState,
+    scratch_pager: &std::sync::Arc<crate::pager::Pager<V>>,
+    scratch: &str,
+    new_root: u64,
+    new_cat_root: u64,
+    new_next: u64,
+    old_next: u64,
+) -> Result<PendingSwap> {
     {
         let mut f = db.vfs.open(scratch, OpenMode::CreateOrOpen).await?;
         f.set_len(new_next.saturating_mul(db.page_size as u64))
@@ -186,15 +238,11 @@ pub(super) async fn build_scratch<V: Vfs + Clone>(
         f.sync().await?;
     }
 
-    // Flush the compacted pages the last streaming round left dirty. The header
-    // is written after this, so the scratch is complete before the file claims
-    // to describe it.
-    db.pager.flush_main_to(db.realm_id, scratch).await?;
+    // Flush the remaining dirty compacted pages from the isolated scratch pager.
+    scratch_pager.flush_main_to(db.realm_id, scratch).await?;
 
-    // Write the scratch header into slot A (passing B as "previous" so
-    // `commit_header` targets A). The anchor is snapshotted after the flush so
-    // it covers every nonce the flush consumed — including the ones the rebuild's
-    // anchor refreshes already made durable in the live header.
+    // Snapshot anchor & cursor from the shared nonce generator / live header
+    // after the final scratch flush so every consumed nonce is covered.
     let new_commit_id = state.latest_commit_id + 1;
     let new_seq = db.pager.header_cursor()?.next_seq()?;
     let counter_anchor = db.pager.pending_anchor();
@@ -299,6 +347,7 @@ async fn commit_swap<V: Vfs + Clone>(
     Ok(RepackOutcome {
         pages_reclaimed,
         bytes_truncated: pages_reclaimed.saturating_mul(db.page_size as u64),
+        declined_readers_pinned: false,
     })
 }
 
@@ -351,9 +400,14 @@ mod tests {
 
         let compacted_pages = {
             let state = db.writer.lock().await;
-            build_scratch(&db, &state, &scratch_path(&db))
+            let scratch_pager = std::sync::Arc::new(
+                db.pager
+                    .open_scratch_pager(state.latest_commit_id.saturating_add(1)),
+            );
+            build_scratch(&db, &state, &scratch_pager, &scratch_path(&db), None)
                 .await
                 .expect("a repack must not be bounded by the anchor budget")
+                .expect("unbudgeted repack completes")
                 .new_next
         };
         assert!(
@@ -392,7 +446,11 @@ mod tests {
         let before = db.pager.durable_anchor();
         {
             let state = db.writer.lock().await;
-            build_scratch(&db, &state, &scratch_path(&db))
+            let scratch_pager = std::sync::Arc::new(
+                db.pager
+                    .open_scratch_pager(state.latest_commit_id.saturating_add(1)),
+            );
+            build_scratch(&db, &state, &scratch_pager, &scratch_path(&db), None)
                 .await
                 .unwrap();
         }
@@ -435,24 +493,33 @@ mod tests {
         // just wrote. Held-whole behaviour would show up as the entire new tree,
         // because dirty pages are never evicted.
         let state = db.writer.lock().await;
+        let scratch_pager = std::sync::Arc::new(
+            db.pager
+                .open_scratch_pager(state.latest_commit_id.saturating_add(1)),
+        );
         let mut compacted = BTree::open(
-            db.pager.clone(),
+            scratch_pager.clone(),
             db.realm_id,
             0,
             RESERVED_PAGES,
             db.page_size,
         );
-        stream_dense_tree(
+        let scratch_path = scratch_path(&db);
+        let _ = stream_dense_tree(
             &db,
-            &scratch_path(&db),
-            state.root_page_id,
-            state.next_page_id,
+            &scratch_pager,
+            StreamArgs {
+                scratch: &scratch_path,
+                source_root: state.root_page_id,
+                source_next: state.next_page_id,
+                budget: None,
+            },
             &mut compacted,
             |_| true,
         )
         .await
         .unwrap();
-        let resident = db.pager.inner.buffer_pool.lock().len();
+        let resident = scratch_pager.inner.buffer_pool.lock().len();
         let compacted_pages = compacted.next_page_id().saturating_sub(RESERVED_PAGES);
 
         assert!(
@@ -494,7 +561,13 @@ mod tests {
             {
                 let state = db.writer.lock().await;
                 let scratch = scratch_path(&db);
-                build_scratch(&db, &state, &scratch).await.unwrap();
+                let scratch_pager = std::sync::Arc::new(
+                    db.pager
+                        .open_scratch_pager(state.latest_commit_id.saturating_add(1)),
+                );
+                build_scratch(&db, &state, &scratch_pager, &scratch, None)
+                    .await
+                    .unwrap();
             }
         }
 

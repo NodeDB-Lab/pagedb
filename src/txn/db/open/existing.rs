@@ -124,6 +124,7 @@ impl<V: Vfs + Clone> Db<V> {
         let (mut fields, mut active_slot, mut header_uses_primary) =
             select_header(&mut f, &kek, counterpart_kek.as_ref(), page_size).await?;
         admit_header(&fields, realm, capabilities)?;
+        check_main_file_len(&mut f, &fields, page_size).await?;
 
         // An observer shares the store with a writer, so it pins its commit in
         // the reader table. It claims a slot only after every refusal above,
@@ -135,6 +136,7 @@ impl<V: Vfs + Clone> Db<V> {
             (fields, active_slot, header_uses_primary) =
                 select_header(&mut f, &kek, counterpart_kek.as_ref(), page_size).await?;
             admit_header(&fields, realm, capabilities)?;
+            check_main_file_len(&mut f, &fields, page_size).await?;
             pin.publish(fields.commit_id).await?;
             Some(pin)
         } else {
@@ -306,6 +308,7 @@ impl<V: Vfs + Clone> Db<V> {
             reader_table: ReaderTableRole::Detached,
             #[cfg(test)]
             visibility_test_hook: parking_lot::Mutex::new(None),
+            compaction_segment_cursor: parking_lot::Mutex::new(None),
             #[cfg(test)]
             retirement_defer_hook: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -322,6 +325,51 @@ impl<V: Vfs + Clone> Db<V> {
         recover_open_state(&db, &kek, counterpart_kek.as_ref(), &fields).await?;
         Ok(db)
     }
+}
+
+/// Verify that `main.db` is at least large enough to hold at least one header
+/// slot and every non-zero structural root page named in `fields` (ignoring
+/// `u64::MAX` / `PAGE_NONE` unset sentinels).
+///
+/// Brand-new stores record `next_page_id: 4` while writing only header pages 0
+/// and 1, so `next_page_id` is deliberately not used as the floor. A store
+/// whose slot B was truncated can still open through surviving slot A.
+async fn check_main_file_len<F: crate::vfs::VfsFile>(
+    file: &mut F,
+    fields: &crate::pager::structural_header::MainDbHeaderFields,
+    page_size: usize,
+) -> Result<()> {
+    let mut catalog_root_bytes = [0u8; 8];
+    catalog_root_bytes.copy_from_slice(&fields.catalog_root[..8]);
+    let catalog_root_page_id = u64::from_le_bytes(catalog_root_bytes);
+    let free_list_root_page_id = super::super::core::decode_free_list_root(&fields.free_list_root);
+    let max_nonzero_root = [
+        fields.active_root_page_id,
+        catalog_root_page_id,
+        fields.commit_history_root_page_id,
+        free_list_root_page_id,
+    ]
+    .into_iter()
+    .filter(|&page_id| page_id != 0 && page_id != u64::MAX)
+    .max()
+    .unwrap_or(0);
+    let min_pages = if max_nonzero_root == 0 {
+        1
+    } else {
+        max_nonzero_root.saturating_add(1).max(1)
+    };
+    let expected_min_len = min_pages.saturating_mul(page_size as u64);
+    let actual_len = file.len().await?;
+    if actual_len < expected_min_len {
+        return Err(PagedbError::corruption(
+            crate::errors::CorruptionDetail::FileTruncated {
+                file: "main.db",
+                actual_len,
+                expected_min_len,
+            },
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -346,6 +394,12 @@ mod tests {
                 .unwrap();
             let mut write = db.begin_write().await.unwrap();
             write.put(b"k", b"v").await.unwrap();
+            let seg = db
+                .create_segment(REALM, crate::catalog::codec::SegmentKind::Unspecified)
+                .await
+                .unwrap();
+            let meta = seg.seal().await.unwrap();
+            write.link_segment("catalog-fixture", &meta).await.unwrap();
             write.commit().await.unwrap();
         }
 
@@ -357,7 +411,7 @@ mod tests {
             let mut file = vfs.open("/main.db", OpenMode::ReadWrite).await.unwrap();
             let mut buf = vec![0u8; PAGE_SIZE];
             let offset = slot * PAGE_SIZE as u64;
-            read_header_slot(&mut file, offset, &mut buf).await.unwrap();
+            let _ = read_header_slot(&mut file, offset, &mut buf).await.unwrap();
 
             let mut salt = [0u8; 16];
             salt.copy_from_slice(&buf[32..48]);
@@ -395,5 +449,194 @@ mod tests {
                 other.map(|_| "opened")
             ),
         }
+    }
+
+    async fn read_main_bytes(vfs: &MemVfs) -> Vec<u8> {
+        let mut file = vfs.open("/main.db", OpenMode::Read).await.unwrap();
+        let len = usize::try_from(file.len().await.unwrap()).unwrap();
+        let mut bytes = vec![0u8; len];
+        crate::vfs::traits::read_exact_at(&mut file, 0, &mut bytes)
+            .await
+            .unwrap();
+        bytes
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn truncated_main_db_reports_corruption_not_key_mismatch() {
+        let vfs = MemVfs::new();
+        {
+            let db = Db::open_internal(vfs.clone(), KEK, PAGE_SIZE, REALM)
+                .await
+                .unwrap();
+            let mut write = db.begin_write().await.unwrap();
+            for i in 0u32..200 {
+                write
+                    .put(format!("k{i:04}").as_bytes(), b"value-payload")
+                    .await
+                    .unwrap();
+            }
+            write.commit().await.unwrap();
+        }
+        let original_len = {
+            let file = vfs.open("/main.db", OpenMode::Read).await.unwrap();
+            file.len().await.unwrap()
+        };
+
+        // Cut inside slot A header (e.g., 3340 bytes) — must report Corruption, not KeyMismatch.
+        for cut in [3340u64, 8192u64, original_len / 2] {
+            let raw = read_main_bytes(&vfs).await;
+            let case_vfs = MemVfs::new();
+            {
+                let mut f = case_vfs
+                    .open("/main.db", OpenMode::CreateNew)
+                    .await
+                    .unwrap();
+                let end = usize::try_from(cut).unwrap().min(raw.len());
+                f.write_at(0, &raw[..end]).await.unwrap();
+                f.sync().await.unwrap();
+            }
+            let before_len = {
+                let f = case_vfs.open("/main.db", OpenMode::Read).await.unwrap();
+                f.len().await.unwrap()
+            };
+            match Db::open_existing(case_vfs.clone(), KEK, PAGE_SIZE, REALM).await {
+                Err(PagedbError::Corruption(_)) => {}
+                other => panic!(
+                    "cut={cut} must report Corruption, got {:?}",
+                    other.map(|_| "opened")
+                ),
+            }
+            let after_len = {
+                let f = case_vfs.open("/main.db", OpenMode::Read).await.unwrap();
+                f.len().await.unwrap()
+            };
+            assert_eq!(after_len, before_len, "failed open must not grow main.db");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn single_truncated_slot_still_opens_via_surviving_slot() {
+        let vfs = MemVfs::new();
+        {
+            let db = Db::open_internal(vfs.clone(), KEK, PAGE_SIZE, REALM)
+                .await
+                .unwrap();
+            let mut write = db.begin_write().await.unwrap();
+            write.put(b"k", b"v").await.unwrap();
+            let seg = db
+                .create_segment(REALM, crate::catalog::codec::SegmentKind::Unspecified)
+                .await
+                .unwrap();
+            let meta = seg.seal().await.unwrap();
+            write.link_segment("catalog-fixture", &meta).await.unwrap();
+            write.commit().await.unwrap();
+        }
+        // Only test header-only truncation tolerance when slot B is absent (fresh store).
+        let fresh = MemVfs::new();
+        {
+            let _db = Db::open_internal(fresh.clone(), KEK, PAGE_SIZE, REALM)
+                .await
+                .unwrap();
+        }
+        let raw = read_main_bytes(&fresh).await;
+        let cut = PAGE_SIZE + 512;
+        {
+            let mut f = fresh.open("/main.db", OpenMode::ReadWrite).await.unwrap();
+            f.set_len(cut as u64).await.unwrap();
+            f.write_at(0, &raw[..cut]).await.unwrap();
+            f.sync().await.unwrap();
+        }
+        assert!(
+            Db::open_existing(fresh, KEK, PAGE_SIZE, REALM)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn v0_1_framed_root_page_reports_format_version_unsupported() {
+        use crate::crypto::Cipher;
+        use crate::crypto::aad::MAIN_DB_SEGMENT_ID;
+        use crate::crypto::kdf::derive_dek;
+        use crate::crypto::nonce::Nonce;
+        use crate::pager::format::page_kind::PageKind;
+
+        let vfs = MemVfs::new();
+        let (root_page_id, file_id, mk_epoch, cipher_id) = {
+            let db = Db::open_internal(vfs.clone(), KEK, PAGE_SIZE, REALM)
+                .await
+                .unwrap();
+            let mut write = db.begin_write().await.unwrap();
+            write.put(b"k", b"v").await.unwrap();
+            let seg = db
+                .create_segment(REALM, crate::catalog::codec::SegmentKind::Unspecified)
+                .await
+                .unwrap();
+            let meta = seg.seal().await.unwrap();
+            write.link_segment("catalog-fixture", &meta).await.unwrap();
+            write.commit().await.unwrap();
+            let state = db.writer.lock().await;
+            (
+                state.catalog_root_page_id,
+                db.file_id,
+                db.mk_epoch.load(std::sync::atomic::Ordering::Relaxed),
+                db.cipher_id,
+            )
+        };
+        assert_ne!(root_page_id, 0);
+        // Extract kek_salt from slot A/B.
+        let mut f = vfs.open("/main.db", OpenMode::Read).await.unwrap();
+        let mut slot = vec![0u8; PAGE_SIZE];
+        let _ = read_header_slot(&mut f, 0, &mut slot).await.unwrap();
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&slot[32..48]);
+        let mk = derive_mk(&KEK, &salt, mk_epoch).unwrap();
+        let dek = derive_dek(&mk, REALM, &file_id).unwrap();
+        let cipher = match cipher_id {
+            CipherId::Aes256Gcm => Cipher::new_aes_gcm(&dek),
+            CipherId::ChaCha20Poly1305 => Cipher::new_chacha20(&dek),
+            CipherId::PlaintextMac => {
+                let ik = crate::crypto::kdf::derive_ik(&mk, REALM, &file_id).unwrap();
+                Cipher::new_plaintext_mac(ik)
+            }
+        };
+        // Rewrite catalog root page in v0.1.0 24-byte header + 50-byte AAD format.
+        let mut page = vec![0u8; PAGE_SIZE];
+        let mut aad50 = [0u8; 50];
+        aad50[0] = cipher.id().as_byte();
+        aad50[1] = PageKind::BTreeLeaf.as_byte();
+        aad50[2..10].copy_from_slice(&mk_epoch.to_le_bytes());
+        aad50[10..18].copy_from_slice(&root_page_id.to_le_bytes());
+        aad50[18..34].copy_from_slice(&REALM.0);
+        aad50[34..50].copy_from_slice(&MAIN_DB_SEGMENT_ID);
+        let nonce = Nonce::from_parts([0x11; 6], 1);
+        let body_end = PAGE_SIZE - 16;
+        let tag = cipher
+            .encrypt_raw_aad(&nonce, &aad50, &mut page[24..body_end])
+            .unwrap();
+        page[body_end..].copy_from_slice(&tag);
+        page[0] = cipher.id().as_byte();
+        page[1] = PageKind::BTreeLeaf.as_byte();
+        page[4..12].copy_from_slice(&mk_epoch.to_le_bytes());
+        page[12..24].copy_from_slice(nonce.as_bytes());
+        {
+            let mut wf = vfs.open("/main.db", OpenMode::ReadWrite).await.unwrap();
+            wf.write_at(root_page_id * PAGE_SIZE as u64, &page)
+                .await
+                .unwrap();
+            wf.sync().await.unwrap();
+        }
+        let before = read_main_bytes(&vfs).await;
+        match Db::open_existing(vfs.clone(), KEK, PAGE_SIZE, REALM).await {
+            Err(PagedbError::FormatVersionUnsupported {
+                stored: 1,
+                supported: 1,
+            }) => {}
+            other => panic!(
+                "v0.1.x root page must report FormatVersionUnsupported, got {:?}",
+                other.map(|_| "opened")
+            ),
+        }
+        assert_eq!(read_main_bytes(&vfs).await, before);
     }
 }

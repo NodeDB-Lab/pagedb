@@ -22,47 +22,87 @@ use crate::{CommitId, Result};
 /// size of the store.
 const REPACK_RECORD_BATCH: usize = 256;
 
-/// Rebuild every record of the tree rooted at `source_root` into `dest` as a
-/// dense tree, streaming the source in bounded batches.
+use super::types::CompactBudget;
+
+/// Monotonic timer safe on both native and `wasm32-unknown-unknown`.
+#[derive(Clone, Copy)]
+pub(super) struct BudgetClock {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    started: std::time::Instant,
+}
+
+impl BudgetClock {
+    pub(super) fn start() -> Self {
+        Self {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            started: std::time::Instant::now(),
+        }
+    }
+
+    pub(super) fn elapsed_ms(&self) -> u64 {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            0
+        }
+    }
+}
+
+/// Returns `true` when `budget` is present and either limit has been reached
+/// after at least one unit of work has run.
+pub(super) fn budget_exhausted(
+    budget: Option<(CompactBudget, BudgetClock)>,
+    units_done: u64,
+) -> bool {
+    if units_done == 0 {
+        return false;
+    }
+    let Some((limit, clock)) = budget else {
+        return false;
+    };
+    (limit.max_pages_relocated > 0 && units_done >= limit.max_pages_relocated)
+        || (limit.max_duration_ms > 0 && clock.elapsed_ms() >= limit.max_duration_ms)
+}
+
+/// Source tree bounds and optional budget for [`stream_dense_tree`].
+pub(super) struct StreamArgs<'a> {
+    pub(super) scratch: &'a str,
+    pub(super) source_root: u64,
+    pub(super) source_next: u64,
+    pub(super) budget: Option<(CompactBudget, BudgetClock)>,
+}
+
+/// Rebuild every record of the tree rooted at `args.source_root` into `dest`
+/// as a dense tree, streaming the source in bounded batches.
 ///
-/// `keep` selects which rows carry over; rejected rows are dropped from the
-/// compacted tree.
-///
-/// The source is walked with no upper key bound — it is read to the end and cut
-/// off at the batch limit — because keys are arbitrary byte strings with no
-/// reserved sentinel and no length ceiling: a scan bounded by any invented
-/// maximum would drop the records at the top of the keyspace and publish a
-/// truncated-but-internally-consistent tree, which is silent durable data loss.
-/// Each batch resumes at the last key with a `0x00` byte appended, the exact
-/// successor in the key ordering, so paging never skips or repeats a record.
-///
-/// Compacted pages are flushed to `scratch` and dropped from the cache before
-/// every source read. That bounds the dirty set, and it is also required for
-/// correctness: the compacted tree addresses the same page-id space as the
-/// source and both are cached under the main file key, so a compacted page left
-/// resident would answer a source read with the wrong page. After the drop, the
-/// source reads come from the untouched `main.db` on disk.
+/// `dest` writes through the isolated `scratch_pager` so compacted pages never
+/// occupy `db.pager`'s buffer pool or block concurrent readers. When `budget`
+/// expires between batches, returns `Ok(None)` so the caller can drop the
+/// scratch file cleanly without losing commits.
 pub(super) async fn stream_dense_tree<V: Vfs + Clone>(
     db: &Db<V>,
-    scratch: &str,
-    source_root: u64,
-    source_next: u64,
+    scratch_pager: &Arc<crate::pager::Pager<V>>,
+    args: StreamArgs<'_>,
     dest: &mut BTree<V>,
     keep: impl Fn(&[u8]) -> bool + Send,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     let source = BTree::open(
         db.pager.clone(),
         db.realm_id,
-        source_root,
-        source_next,
+        args.source_root,
+        args.source_next,
         db.page_size,
     );
-    let mut loader = dest.bulk_loader_to(scratch)?;
+    let mut loader = dest.bulk_loader_to(args.scratch)?;
     let mut cursor: Vec<u8> = Vec::new();
+    let mut moved: u64 = 0;
     loop {
-        db.pager.flush_main_to(db.realm_id, scratch).await?;
-        db.pager.reset_main_pages()?;
-
+        if budget_exhausted(args.budget, moved) {
+            return Ok(None);
+        }
         let batch = source
             .collect_batch_from(&cursor, REPACK_RECORD_BATCH)
             .await?;
@@ -74,33 +114,30 @@ pub(super) async fn stream_dense_tree<V: Vfs + Clone>(
         cursor.push(0);
         let exhausted = batch.len() < REPACK_RECORD_BATCH;
 
-        // The value carries through by refcount; only the key, which the staged
-        // record owns, is copied. The batch the source already handed over is
-        // admitted in one call, so the loader sees the same bounded run of
-        // records this loop holds rather than one Vec per record.
         let kept: Vec<(Vec<u8>, Bytes)> = batch
             .into_iter()
             .filter(|(key, _)| keep(key))
             .map(|(key, value)| (key.to_vec(), value))
             .collect();
         if !kept.is_empty() {
+            moved = moved.saturating_add(kept.len() as u64);
             loader.push_batch(kept).await?;
         }
-        // A compacted page is written once and never read back, so flushing it
-        // out between batches costs nothing and keeps the pool from growing
-        // with the tree instead of with the budget. The reset is what makes the
-        // next source read come from the untouched main.db rather than a
-        // resident compacted page at the same page id.
-        if db.pager.main_dirty_at_budget() {
-            db.pager.flush_main_to(db.realm_id, scratch).await?;
-            db.pager.reset_main_pages()?;
+        // Flush and evict only from the isolated scratch pager; the live
+        // pager's cache stays intact for concurrent readers.
+        if scratch_pager.main_dirty_at_budget() {
+            scratch_pager
+                .flush_main_to(db.realm_id, args.scratch)
+                .await?;
+            scratch_pager.reset_main_pages()?;
         }
 
         if exhausted {
             break;
         }
     }
-    loader.finish().await
+    loader.finish().await?;
+    Ok(Some(moved))
 }
 
 /// Catalog segment rows read per batch while compaction walks them. A row is a
