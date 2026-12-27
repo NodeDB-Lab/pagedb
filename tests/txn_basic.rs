@@ -545,3 +545,40 @@ async fn readers_can_begin_while_a_write_txn_is_open() {
         Some(b"uncommitted".as_ref())
     );
 }
+
+/// Sealing takes one of two paths by the size of the dirty set. The commits
+/// here cover both, and a reopen reads every page back from storage.
+#[tokio::test(flavor = "current_thread")]
+async fn commits_from_one_page_to_many_survive_reopen() {
+    for page_size in [4096usize, 16 * 1024, 64 * 1024] {
+        let vfs = MemVfs::new();
+        let open = || {
+            Db::open(
+                vfs.clone(),
+                [9u8; 32],
+                page_size,
+                RealmId::new([1; 16]),
+                OpenOptions::default(),
+            )
+        };
+        let value = |pages: u8| vec![pages; usize::from(pages) * page_size + 1];
+
+        let db = open().await.unwrap();
+        for pages in 0..20u8 {
+            let mut w = db.begin_write().await.unwrap();
+            w.put(&[pages], &value(pages)).await.unwrap();
+            w.commit().await.unwrap();
+        }
+        drop(db);
+
+        let db = open().await.unwrap();
+        let r = db.begin_read().await.unwrap();
+        for pages in 0..20u8 {
+            assert_eq!(
+                r.get(&[pages]).await.unwrap().as_deref(),
+                Some(value(pages).as_slice()),
+                "page size {page_size}, value of {pages} pages"
+            );
+        }
+    }
+}

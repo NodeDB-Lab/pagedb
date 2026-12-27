@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Performance
+
+- **Faster small commits** — a flush of up to 48 KiB of dirty pages seals them on the calling thread instead of waking the thread pool.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added
