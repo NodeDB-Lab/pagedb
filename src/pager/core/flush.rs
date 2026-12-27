@@ -20,6 +20,13 @@ use crate::vfs::types::{OpenMode, WriteReq};
 use crate::vfs::{Vfs, VfsFile};
 use crate::{RealmId, Result};
 
+/// Largest dirty set, in bytes, that a flush seals on the calling thread.
+///
+/// Waking the thread pool costs about as much as sealing this many bytes, so a
+/// commit of a few pages is faster without it. The limit is in bytes because
+/// the cost of sealing a page grows with the page size.
+const INLINE_SEAL_MAX_BYTES: usize = 48 * 1024;
+
 /// The file a rekey rebuilds `main.db` into, with the epoch and key that file's
 /// pages seal under. A rebuild passes this to every page it writes, so the pager's
 /// active epoch stays on the epoch the live header names until the rename.
@@ -269,24 +276,33 @@ impl<V: Vfs> Pager<V> {
             }
         };
 
-        // Parallel AEAD seal across all dirty pages. Each (`wire`, `nonce`,
-        // `kind`, `birth`, `page_id`) tuple is independent — no shared mutable state.
-        // The cipher and `flush_epoch` are shared by reference.
-        prepared
-            .par_iter_mut()
-            .zip(nonces.par_iter())
-            .try_for_each(|((pid, kind, birth, wire), nonce)| -> Result<()> {
-                let aad = Aad::from_fields(AadFields {
-                    cipher_id: cipher_id.as_byte(),
-                    page_kind: kind.as_byte(),
-                    mk_epoch: flush_epoch,
-                    page_id: *pid,
-                    realm_id,
-                    segment_id,
-                    birth: *birth,
-                });
-                seal_data_page(wire, *kind, 0, flush_epoch, nonce, &aad, cipher)
-            })?;
+        // AEAD seal of every dirty page. Each (`wire`, `nonce`, `kind`, `birth`,
+        // `page_id`) tuple is independent — no shared mutable state. The cipher
+        // and `flush_epoch` are shared by reference.
+        let seal = |((pid, kind, birth, wire), nonce): (
+            &mut (u64, PageKind, u64, Vec<u8>),
+            &Nonce,
+        )|
+         -> Result<()> {
+            let aad = Aad::from_fields(AadFields {
+                cipher_id: cipher_id.as_byte(),
+                page_kind: kind.as_byte(),
+                mk_epoch: flush_epoch,
+                page_id: *pid,
+                realm_id,
+                segment_id,
+                birth: *birth,
+            });
+            seal_data_page(wire, *kind, 0, flush_epoch, nonce, &aad, cipher)
+        };
+        if prepared.len().saturating_mul(page_size) <= INLINE_SEAL_MAX_BYTES {
+            prepared.iter_mut().zip(&nonces).try_for_each(seal)?;
+        } else {
+            prepared
+                .par_iter_mut()
+                .zip(nonces.par_iter())
+                .try_for_each(seal)?;
+        }
 
         // Issue physical-id-order vectored writes.
         let mut reqs: Vec<WriteReq<'_>> = Vec::with_capacity(prepared.len());
