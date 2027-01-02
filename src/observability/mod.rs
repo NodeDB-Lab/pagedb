@@ -56,6 +56,13 @@ pub struct DbStats {
     /// Number of entries currently in the persistent free-list (both
     /// free-list rows and deferred-free pairs combined).
     pub free_list_pending_entries: u64,
+    /// Number of free-list entries pinned by an active reader (in-process or
+    /// cross-process reader table) — i.e. freed strictly after the oldest reader
+    /// pin. Pages freed at or before the oldest reader pin are excluded; commit-
+    /// history retention is excluded. Zero when no reader is active.
+    pub reader_pinned_free_pages: u64,
+    /// Configured database page size in bytes.
+    pub page_size: u64,
     /// Cumulative spill bytes written to the per-transaction tmp file for the
     /// currently active write transaction, or 0 if no write transaction is active.
     pub spill_bytes_in_use: u64,

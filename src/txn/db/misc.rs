@@ -162,6 +162,10 @@ impl<V: Vfs + Clone> Db<V> {
             }
         };
 
+        let reader_pinned_free_pages = self
+            .reader_pinned_free_pages(snapshot.free_list_root_page_id)
+            .await?;
+
         // Main database file size.
         let main_db_bytes = self
             .vfs
@@ -190,52 +194,9 @@ impl<V: Vfs + Clone> Db<V> {
             u32::try_from(self.pending_tombstones.lock().len()).unwrap_or(u32::MAX);
 
         // Segment stats from catalog.
-        let (segments_live, segments_total_bytes) = if catalog_root == 0 {
-            (0u32, 0u64)
-        } else {
-            let tree = BTree::open_snapshot(
-                self.pager.clone(),
-                self.realm_id,
-                catalog_root,
-                catalog_next,
-                self.page_size,
-                crate::CommitId(latest_commit_id),
-            );
-
-            // Streamed in bounded batches: how many segments a realm has linked
-            // is the embedder's business, and a metrics call must not size an
-            // allocation by it.
-            let seg_prefix = [CatalogRowKind::Segment as u8];
-            let mut cursor: Vec<u8> = seg_prefix.to_vec();
-            let mut seg_count = 0u32;
-            let mut seg_bytes = 0u64;
-            loop {
-                let batch = tree
-                    .collect_prefix_batch_from(&seg_prefix, &cursor, SEGMENT_ROW_BATCH)
-                    .await?;
-                let Some((last_key, _)) = batch.last() else {
-                    break;
-                };
-                cursor.clear();
-                cursor.extend_from_slice(last_key);
-                cursor.push(0);
-                let exhausted = batch.len() < SEGMENT_ROW_BATCH;
-
-                for (_key, value) in &batch {
-                    seg_count = seg_count.saturating_add(1);
-                    seg_bytes = seg_bytes
-                        .checked_add(Catalog::decode_segment_meta(value)?.total_bytes)
-                        .ok_or_else(|| {
-                            PagedbError::arithmetic_overflow("stats.segments_total_bytes")
-                        })?;
-                }
-                if exhausted {
-                    break;
-                }
-            }
-
-            (seg_count, seg_bytes)
-        };
+        let (segments_live, segments_total_bytes) = self
+            .segment_stats(catalog_root, catalog_next, latest_commit_id)
+            .await?;
 
         Ok(DbStats {
             latest_commit_id,
@@ -256,8 +217,78 @@ impl<V: Vfs + Clone> Db<V> {
             mmap_bytes_in_use: self.mmap_bytes_in_use.load(AtOrd::Relaxed),
             mk_epoch: self.mk_epoch.load(AtOrd::SeqCst),
             free_list_pending_entries,
+            reader_pinned_free_pages,
+            page_size: self.page_size as u64,
             spill_bytes_in_use: self.spill_bytes_in_use.load(AtOrd::Relaxed),
         })
+    }
+
+    /// Count free-list entries freed strictly after the oldest live reader pin
+    /// (in-process or reader table), excluding pages already freed at or before
+    /// the pinned commit and excluding commit-history retention.
+    async fn reader_pinned_free_pages(&self, free_list_root_page_id: u64) -> Result<u64> {
+        let Some(floor) = self.oldest_store_pin().await? else {
+            return Ok(0);
+        };
+        let Some(strict_floor) = floor.checked_add(1) else {
+            return Ok(0);
+        };
+        crate::pager::freelist::count_at_or_above_floor(
+            &self.pager,
+            self.realm_id,
+            free_list_root_page_id,
+            strict_floor,
+        )
+        .await
+    }
+
+    /// Count live catalog segments and sum their total bytes in bounded batches.
+    async fn segment_stats(
+        &self,
+        catalog_root: u64,
+        catalog_next: u64,
+        latest_commit_id: u64,
+    ) -> Result<(u32, u64)> {
+        if catalog_root == 0 {
+            return Ok((0, 0));
+        }
+        let tree = BTree::open_snapshot(
+            self.pager.clone(),
+            self.realm_id,
+            catalog_root,
+            catalog_next,
+            self.page_size,
+            crate::CommitId(latest_commit_id),
+        );
+        let seg_prefix = [CatalogRowKind::Segment as u8];
+        let mut cursor: Vec<u8> = seg_prefix.to_vec();
+        let mut seg_count = 0u32;
+        let mut seg_bytes = 0u64;
+        loop {
+            let batch = tree
+                .collect_prefix_batch_from(&seg_prefix, &cursor, SEGMENT_ROW_BATCH)
+                .await?;
+            let Some((last_key, _)) = batch.last() else {
+                break;
+            };
+            cursor.clear();
+            cursor.extend_from_slice(last_key);
+            cursor.push(0);
+            let exhausted = batch.len() < SEGMENT_ROW_BATCH;
+
+            for (_key, value) in &batch {
+                seg_count = seg_count.saturating_add(1);
+                seg_bytes = seg_bytes
+                    .checked_add(Catalog::decode_segment_meta(value)?.total_bytes)
+                    .ok_or_else(|| {
+                        PagedbError::arithmetic_overflow("stats.segments_total_bytes")
+                    })?;
+            }
+            if exhausted {
+                break;
+            }
+        }
+        Ok((seg_count, seg_bytes))
     }
 }
 
@@ -354,5 +385,71 @@ mod tests {
             .await
             .expect_err("malformed segment metadata must surface");
         assert!(matches!(err, PagedbError::Corruption(_)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_reader_pinned_free_pages_excludes_pre_reader_frees() {
+        let db = Db::open_internal(MemVfs::new(), [9u8; 32], PAGE, REALM)
+            .await
+            .unwrap();
+
+        // Populate and overwrite rows with no open reader to leave reusable
+        // free-list entries created before any reader pins the store.
+        for i in 0u32..40 {
+            let mut w = db.begin_write().await.unwrap();
+            w.put(format!("pre-{i:03}").as_bytes(), &vec![0x11u8; 512])
+                .await
+                .unwrap();
+            w.commit().await.unwrap();
+        }
+        for i in 0u32..40 {
+            let mut w = db.begin_write().await.unwrap();
+            w.delete(format!("pre-{i:03}").as_bytes()).await.unwrap();
+            w.commit().await.unwrap();
+        }
+
+        let no_reader = db.stats().await.unwrap();
+        assert_eq!(no_reader.page_size, PAGE as u64);
+        assert!(
+            no_reader.free_list_pending_entries > 0,
+            "expected pre-reader free-list entries: {no_reader:?}"
+        );
+        assert_eq!(no_reader.reader_pinned_free_pages, 0);
+
+        // Open a reader, then commit a separate batch of writes and deletes so
+        // only the post-reader frees are pinned by this reader.
+        let reader = db.begin_read().await.unwrap();
+        let after_open = db.stats().await.unwrap();
+        assert_eq!(
+            after_open.reader_pinned_free_pages, 0,
+            "pre-reader free list must not count as reader-pinned: {after_open:?}"
+        );
+
+        let mut w = db.begin_write().await.unwrap();
+        for i in 0u32..20 {
+            w.put(format!("post-{i:03}").as_bytes(), &vec![0x22u8; 512])
+                .await
+                .unwrap();
+        }
+        w.commit().await.unwrap();
+        let mut w = db.begin_write().await.unwrap();
+        for i in 0u32..20 {
+            w.delete(format!("post-{i:03}").as_bytes()).await.unwrap();
+        }
+        w.commit().await.unwrap();
+
+        let with_reader = db.stats().await.unwrap();
+        assert!(
+            with_reader.reader_pinned_free_pages > 0,
+            "post-reader frees must be counted: {with_reader:?}"
+        );
+        assert!(
+            with_reader.reader_pinned_free_pages < with_reader.free_list_pending_entries,
+            "pre-reader frees must be excluded from reader_pinned_free_pages: {with_reader:?}"
+        );
+
+        drop(reader);
+        let after_drop = db.stats().await.unwrap();
+        assert_eq!(after_drop.reader_pinned_free_pages, 0);
     }
 }
